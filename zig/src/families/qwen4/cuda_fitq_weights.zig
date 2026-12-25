@@ -109,7 +109,7 @@ pub fn Weights(comptime C: type) type {
                 out.router_buf = try C.DeviceBuffer.alloc(d, rp.total);
                 const base = out.router_buf.?.ptr;
                 out.plan = .{ .members = base + rp.members, .items = base + rp.items, .counts = base + rp.counts, .rank = if (rp.wide) base + rp.rank else 0, .hist = if (rp.wide) base + rp.hist else 0 };
-                out.route = try g.activation.?.module.function("q4_route");
+                out.route = try g.activation.?.module.function("q4_route_ranked");
                 out.mix = try g.activation.?.module.function("q4_mix_exl3");
             }
             try s.synchronize();
