@@ -216,8 +216,16 @@ pub fn checkGpu(sm: u32, integrated: bool) Error!void {
         return error.FitqOffloadUnsupportedGpu;
     }
     if (sm != 120 or integrated) {
-        if (!builtin.is_test) std.log.err("fitq-offload: sm_120-only gate refused GPU sm_{d} (integrated={any}); FITQ expert offload requires discrete sm_120 Blackwell", .{ sm, integrated });
-        return error.FitqOffloadUnsupportedGpu;
+        // KXL3 local patch: admit discrete sm_89 (Ada). The offload machinery - pinned host RAM,
+        // async DMA copies, CUDA events, per-layer LRU - is arch-portable CUDA; upstream's sm_120-only
+        // gate reflects its validation matrix, not a hardware requirement. sm_121 stays hard-refused
+        // above (unified memory must never offload). EXPERIMENTAL: unvalidated by upstream.
+        if (sm == 89 and !integrated) {
+            if (!builtin.is_test) std.log.warn("fitq-offload: admitting discrete sm_89 via local patch - EXPERIMENTAL, upstream validates sm_120 only", .{});
+        } else {
+            if (!builtin.is_test) std.log.err("fitq-offload: sm_120-only gate refused GPU sm_{d} (integrated={any}); FITQ expert offload requires discrete sm_120 Blackwell", .{ sm, integrated });
+            return error.FitqOffloadUnsupportedGpu;
+        }
     }
 }
 

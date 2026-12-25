@@ -56,6 +56,12 @@ fn fq10Index(c: Code) ?usize {
     inline for (fq10s, 0..) |n, i| if (c == n) return i;
     return null;
 }
+/// KS_C=8 split-trellis codes served by the warp-partitioned-N 1..8 row kernel (fitq_dec_wn.cuh).
+pub const wn_codes = [_]Code{ .t4, .t5, .t6 };
+fn wnIndex(c: Code) ?usize {
+    inline for (wn_codes, 0..) |n, i| if (c == n) return i;
+    return null;
+}
 comptime {
     for (codes) |c| std.debug.assert(c.fq10() == (fq10Index(c) != null));
     for (codes) |c| std.debug.assert(c.hasVsum() == (fq10Index(c) != null));
@@ -67,6 +73,11 @@ fn decShared(ntx: u32) u32 {
 
 fn narrowShared(ntx: u32) u32 {
     return host.narrow_warps * 8 * ntx * 128 * 4 + 16;
+}
+
+/// Dynamic shared bytes for warp-partitioned-N decode: [8*ntx][RSTR=128] int32 + arrival flag (16B aligned).
+pub fn wnShared(ntx: u32) u32 {
+    return 8 * ntx * 128 * 4 + 16;
 }
 
 fn slot(e: u32) usize {
@@ -117,6 +128,8 @@ pub const Kernels = struct {
     pre_fns: [codes.len][2]Function,
     once_fns: [codes.len][2]Function,
     narrow_fns: [codes.len][2][2]Function,
+    wn_fns: [wn_codes.len]Function,
+    wn_grid: [wn_codes.len]u32,
     item_fns: [codes.len]Function,
     quarter_fns: [codes.len]Function,
     compact_fns: [codes.len][2]Function,
@@ -240,6 +253,12 @@ pub const Kernels = struct {
                 k.dec8_fns[bi][v] = f;
                 k.dec8_grid[bi][v] = k.sms * @max(try f.occupancy(dec_threads, decShared(1)), 1);
             }
+        }
+        inline for (wn_codes, 0..) |c, wi| {
+            const f = try k.dec_mod.function("tf_fitq_dec_narrow_wn_" ++ @tagName(c) ++ "_1");
+            if (wnShared(1) > 48 * 1024) try f.allowDynamicShared(wnShared(1));
+            k.wn_fns[wi] = f;
+            k.wn_grid[wi] = k.sms * @max(try f.occupancy(dec_threads, wnShared(1)), 1);
         }
         k.rot_static_max = 0;
         inline for (0..rot_blocks) |b| {
@@ -454,6 +473,25 @@ pub const Kernels = struct {
     }
     pub fn decodeNarrowSums(k: *const Kernels, s: Stream, code: Code, seg: Seg, rows: u32) !void {
         return k.narrowVar(s, code, seg, rows, 1);
+    }
+
+    /// Warp-partitioned-N non-atomic split-K decode for t4/t5/t6 at 1..8 rows (fitq_dec_wn.cuh).
+    pub fn decodeNarrowWn(k: *const Kernels, s: Stream, code: Code, segs: []const Seg, rows: u32) !void {
+        if (segs.len == 0) return;
+        const wi = wnIndex(code) orelse return error.FitqShape;
+        if (rows == 0 or rows > 8) return error.FitqShape;
+        for (segs) |sg| {
+            if (sg.nks <= 0 or sg.units < 0) return error.FitqShape;
+            if (sg.nks > 1 and (sg.acc == 0 or sg.cnt == 0)) return error.FitqShape;
+        }
+        const total_i = segs[segs.len - 1].unit0 + segs[segs.len - 1].units;
+        if (total_i <= 0) return;
+        const total: u32 = @intCast(total_i);
+        const grid = @max(@min(k.wn_grid[wi], total), 1);
+        var a: launch.Args = .{};
+        inline for (.{ try SegTab.of(segs), @as(i32, @intCast(segs.len)), @as(i32, @intCast(rows)) }) |x| a.add(x);
+        const cfg: launch.Config = .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = dec_threads }, .shared = wnShared(1) };
+        try launch.launch(k.wn_fns[wi], cfg, s, &a);
     }
 
     fn narrowVar(k: *const Kernels, s: Stream, code: Code, seg: Seg, rows: u32, v: usize) !void {

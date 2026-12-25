@@ -138,6 +138,29 @@ TF_FITQ_NARROW(t5, Fq10T5, 1) TF_FITQ_NARROW(t5, Fq10T5, 2)
 TF_FITQ_NARROW(t6, Fq10T6, 1) TF_FITQ_NARROW(t6, Fq10T6, 2)
 TF_FITQ_NARROW(plain8, T8, 1) TF_FITQ_NARROW(plain8, T8, 2)
 
+#include "fitq_dec_wn.cuh"
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t4_1(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T4, 1>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t5_1(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T5, 1>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t5_2(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T5, 2>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t6_1(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T6, 1>(segs, nseg, rows);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_fitq_dec_narrow_wn_t6_2(
+        const __grid_constant__ tf_fitq::SegTab segs, int nseg, int rows) {
+    tf_fitq::narrow_wn_fq10_body<tf_fitq::Fq10T6, 2>(segs, nseg, rows);
+}
+
 // Roofline small-row (1..16 rows) dense decode: t3p5_4v MB=3 + zero-spill Stream-K (fitq_sk.cuh).
 TF_FITQ_DEC_U4V(t3p5_4v_mb3, Fq10T3p5U4v, 3)
 

@@ -70,6 +70,7 @@ pub const Launch = struct {
     narrow_from: u32 = 1,
     /// The narrow driver's segment at 5-16 rows where it differs from narrow_seg (narrowRows: plain8), else null.
     narrow_seg5: ?fq.Seg = null,
+    wn_tab: ?u32 = null,
     /// Nibble-sum launches whose members carry row value sums: each segment's Matrix.vsum in launch order, decoded at
     vs: ?[most]u64 = null,
 
@@ -134,6 +135,11 @@ pub fn quartersFit(code: fq.Code, segs: []const fq.Seg, rows: u32) bool {
 const Tab = [most]fq.Seg;
 
 /// On by default: a launch's 17-64 verify rows run as one decode launch; TF_FLASHNEXT_FITQ_CHUNK=0 does not.
+/// On by default (TF_FITQ_WN=0 disables): warp-partitioned-N non-atomic split-K decode for t4/t5/t6 at 1..8 rows.
+fn wnOn() bool {
+    return @import("sys").environment.read(bool, "TF_FITQ_WN", true) catch true;
+}
+
 pub fn chunkOn() bool {
     // the startup check refused every malformed value already, so a plain default stands here
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_FITQ_CHUNK", true) catch true;
@@ -393,6 +399,9 @@ pub const Kit = struct {
         // 17-64 rows: one launch on the plan's segments, decided before any 1-16-row path of the launch's own (the
         if (r > fq.decode_rows) return kit.decodeRows(s, &l, l.tab, r, false);
         const p5_skip_narrow = fq.p5.on() and (l.code == .t5 or l.code == .t6) and r <= 8;
+        if (r <= 8 and wnOn()) if (l.wn_tab) |wn| {
+            return kit.k.decodeNarrowWn(s, l.code, kit.tabs.items[wn][0..l.nseg], r);
+        };
         if (l.narrow and !p5_skip_narrow and r >= l.narrow_from) return kit.k.decodeNarrow(s, l.code, if (r > wide_rows) l.narrow_seg5 orelse l.narrow_seg else l.narrow_seg, r);
         // Value-sum u4v path: FITQ 1.0 t5/t6 at 1-4 rows (5-8 rows take piped t5_p3_1 / t6_p_1) and t3p5/t4 at 1-8 rows
         if (l.vs) |*vs| {
@@ -460,7 +469,7 @@ pub const Kit = struct {
             var nacc: usize = 0;
             for (c.ms[0..c.n]) |m| {
                 k_most = @max(k_most, m.m.k);
-                acc += aligned(fq.accBytes(m.m.n));
+                acc += aligned(fq.host.segAccBytes(m.m.code, m.m.n, m.m.k, sms));
                 cnt += aligned(fq.countBytes(m.m.n));
                 const nb = fq.host.rows128(m.m.n) / 128;
                 if (narrow_on and kit.k.narrowFits(nb, 1) and fq.narrowFrom(m.m.code) != null) nacc += aligned(fq.narrowAccBytes(m.m.n, fq.host.narrowSplitsMost((m.m.k + 63) / 64, nb, sms)));
@@ -507,7 +516,7 @@ pub const Kit = struct {
         for (order[0..c.n], segs[0..c.n]) |i, *sg| {
             const m = c.ms[i].m;
             sg.* = try fq.segment(m, x, .{ .y = c.outs[i], .ldo = c.ldo[i], .acc = acc, .cnt = cnt });
-            acc += aligned(fq.accBytes(m.n));
+            acc += aligned(fq.host.segAccBytes(m.code, m.n, m.k, kit.k.sms));
             cnt += aligned(fq.countBytes(m.n));
         }
         var vs: [most]u64 = undefined;
@@ -538,6 +547,12 @@ pub const Kit = struct {
                 l.narrow_from = narrowFromOf(f.m.code, l.narrow_seg).?;
                 // rows below narrow_from keep the 4-warp driver and its wide / one-wave splits
                 if (l.narrow_from == 1) continue;
+            }
+            if (wnOn() and fq.host.wnCode(f.m.code)) {
+                var w: Tab = undefined;
+                @memcpy(w[0..own.len], own);
+                _ = fq.host.planWn(w[0..own.len], fq.host.wnSplits(@intCast(own[0].kt), p.blocks, kit.k.sms));
+                l.wn_tab = try kit.addTab(gpa, w[0..own.len]);
             }
             l.short16 = false;
             if (wideSplitOn()) for ([_]u32{ 1, 2 }) |ntx| {
