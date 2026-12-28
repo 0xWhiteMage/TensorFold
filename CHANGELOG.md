@@ -4,6 +4,34 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- inkling2: stage CUDA text weights through two pinned windows (#12358). Thanks to @lotar.
+
+- fix(qwen4): support TF_QWEN4_PLE_POPULATE=1 for exact-BF16 packed PLE tables (#12362). Thanks to @cantkow.
+
+- Qwen4 Metal: release a stopped host after a reported command fault retires (#12345). Thanks to @plotarmordev.
+
+- Server & cluster: forward caller key scopes/digests across `serve --router`, accept rank-link proofs concurrently via `rank_gate`/`ring_accept`, bound cluster incarnation jumps and authenticate pairing metadata (wire v2) while surviving aborted accepts, and check Windows key-file DACLs in `file_meta`.
+
+- fitq: verify reconstructed original `config.json` digest (0 or 1 trailing LF) when a FITQ 2.0 checkpoint lacks a `source_files.config.json` pin (#12263). Thanks to @amir-ag.
+
+- hip: add bit-exact 12-bit exponent-windowed BF16 MoE expert GEMV prototype (#12293). Thanks to @discochuck.
+
+- hip: add bit-exact batched multi-vector BF16 LM-head GEMV prototype (#12292). Thanks to @discochuck.
+
+- Tokenizer: merge repeated `trainer_spec` and `normalizer_spec` records when parsing SentencePiece ModelProto files so later records update only the fields they set and BPE models are not misread as Unigram (#12326). Thanks to @joshuaswarren.
+
+- CUDA: enable embedded MTP speculative decode for Qwen4-35B-A3B (`--tp 1/2/4`) and Flash Next 125B (`--tp 4`) NVFP4 on `sm_70`, refusing external `--drafter` and `--mtp-drafts` (#7665). Thanks to @jkyamog.
+
+- Vulkan: a tokenizer.json vocabulary piece named `Metaspace` no longer switches a ByteLevel tokenizer into SentencePiece mode; the mode comes from the pre-tokenizer and decoder types, including sequences (#12323). Thanks to @joshuaswarren.
+
+- Tokenizer: read `\xHH` escapes in regex split patterns as UTF-8 bytes so consecutive escapes form one character, refusing invalid or incomplete sequences (#12317). Thanks to @joshuaswarren.
+
+- Tokenizer: drop numeric HTML references to control characters and Unicode noncharacters in UMT5 prompt cleaning, matching `html.unescape` (#12314). Thanks to @joshuaswarren.
+
+- CUDA graphs: when the device runs out of memory during a capture, drop the graphs unused for longest and try once more, and pause new captures after a failed one instead of turning graphs off for the rest of the run (#12200). Thanks to @nvmmonkey.
+
+- Server: gate `/v1/sessions/*` behind opt-in `--session-dir` with validated names, explicit `[admin]` scope, exclusive `0600` no-symlink I/O, and `--confidential` refusal; close connections on unread request bodies, trim framing headers with RFC 9110 OWS only, and bound receipt float conversions.
+
 - Desktop app: pin the bundled macOS ARM64 engine manifest to `1.5.0` and admit `1.5.0` benchmark receipts while keeping `1.2.8` receipts readable.
 
 - SiOQ v0.9.8 kernels: add shared Metal, CUDA and HIP kernels (HI6_LUT64, HI6 uniform, HSQ4-G16, FWHT-128 quantization and ReSET helpers) with Gate 1-5 contract coverage, including Volta sm_70 HSQ4 records; no serving path calls them yet (#11007). Thanks to @gilby.
