@@ -49,6 +49,12 @@ pub fn Kernels(comptime C: type) type {
         last_pos_len: usize = 0,
         last_dim: u32 = 0,
         last_theta: f64 = 0,
+        lt_on: bool = false,
+        lt_lib: if (@hasDecl(C, "cublaslt")) ?C.cublaslt.Library else void = if (@hasDecl(C, "cublaslt")) null else {},
+        lt_ws: if (@hasDecl(C, "cublaslt")) ?B.Buffer else void = if (@hasDecl(C, "cublaslt")) null else {},
+        lt_keys: if (@hasDecl(C, "cublaslt")) [32][3]u64 else void = if (@hasDecl(C, "cublaslt")) undefined else {},
+        lt_plans: if (@hasDecl(C, "cublaslt")) [32]C.cublaslt.Linear else void = if (@hasDecl(C, "cublaslt")) undefined else {},
+        lt_count: usize = 0,
         pub fn load(a: std.mem.Allocator, b: *B, images: Images) !*Self {
             try b.enter();
             const k = try a.create(Self);
@@ -64,10 +70,34 @@ pub fn Kernels(comptime C: type) type {
             var attention = try C.block_attention.BlockAttention.load(b.driver);
             errdefer attention.unload();
             k.* = .{ .a = a, .b = b, .draft = draft, .topk_module = topk_module, .rows_module = rows_module, .conv_fn = try draft.function("tf_q4d2_conv"), .rope_fn = try draft.function("tf_q4d2_rope"), .heads_fn = try draft.function("tf_q4d2_heads"), .topk_fn = try topk_module.function("tf_ink2_df2_topk16"), .rows_fn = try rows_module.function("tf_ink2_rowdot_tiles_bf16_staged"), .norms = norms, .attention = attention, .small = try b.allocate(small_bytes) };
+            if (comptime @hasDecl(C, "cublaslt")) {
+                const want = if (@import("sys").getenv("TF_QWEN4_DFLASH_CUBLAS")) |v| !std.mem.eql(u8, v, "0") else true;
+                if (want) {
+                    if (C.cublaslt.Library.open()) |lib| {
+                        k.lt_lib = lib;
+                        k.lt_ws = b.allocate(32 << 20) catch null;
+                        if (k.lt_ws != null) {
+                            k.lt_on = true;
+                            std.log.info("Qwen4 CUDA DFlash2: cublasLt BF16 projection enabled (32 MiB workspace)", .{});
+                        } else {
+                            if (k.lt_lib) |*l| l.close();
+                            k.lt_lib = null;
+                        }
+                    } else |_| {}
+                }
+            }
             return k;
         }
         pub fn deinit(k: *Self) void {
             k.b.drain() catch {};
+            if (comptime @hasDecl(C, "cublaslt")) {
+                for (0..k.lt_count) |i| k.lt_plans[i].deinit();
+                k.lt_count = 0;
+                if (k.lt_ws) |ws| k.b.release(ws);
+                k.lt_ws = null;
+                if (k.lt_lib) |*l| l.close();
+                k.lt_lib = null;
+            }
             k.rope_table.deinit(k.b);
             k.b.release(k.small);
             k.attention.unload();
@@ -99,6 +129,29 @@ pub fn Kernels(comptime C: type) type {
             const n_i = std.math.cast(i32, n) orelse return null;
             const cols_i = std.math.cast(i32, cols) orelse return null;
             const y = try scratch.take(x.rows, n, .bf16);
+            if (comptime @hasDecl(C, "cublaslt")) if (k.lt_on) {
+                const ws = k.lt_ws.?;
+                const key: [3]u64 = .{ @intCast(x.rows), @intCast(n), @intCast(cols) };
+                var found: ?usize = null;
+                for (0..k.lt_count) |i| {
+                    if (k.lt_keys[i][0] == key[0] and k.lt_keys[i][1] == key[1] and k.lt_keys[i][2] == key[2]) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found == null and k.lt_count < k.lt_keys.len) {
+                    if (C.cublaslt.Linear.init(&k.lt_lib.?, key[0], key[1], key[2], .bf16, ws.len)) |plan| {
+                        k.lt_keys[k.lt_count] = key;
+                        k.lt_plans[k.lt_count] = plan;
+                        found = k.lt_count;
+                        k.lt_count += 1;
+                    } else |_| {}
+                }
+                if (found) |idx| {
+                    try k.lt_plans[idx].run(addr(x), w.weight.ptr, addr(y), ws.ptr, ws.len, k.b.stream.handle);
+                    return y;
+                }
+            };
             var args: C.Args = .{};
             args.add(addr(x));
             args.add(w.weight.ptr);

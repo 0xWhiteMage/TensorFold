@@ -77,6 +77,13 @@ pub fn Ops(comptime E: type, comptime K: type) type {
         failed: bool = false, // a submit failed: device work was dropped, so no later draft reads its caches
         head_quant: bool = false,
         problem: cfg.Problem = .{},
+        pruned_head: ?Matrix = null,
+        pruned_plan: ?@import("../dflash/pruned_vocab.zig").Plan = null,
+        time_on: bool = false,
+        time_n: u64 = 0,
+        time_submit_ns: u64 = 0,
+        time_topk_ns: u64 = 0,
+        time_d2h_ns: u64 = 0,
         digest: u64 = 0, // every lattice read back, hashed in order: equal inputs must give an equal digest
         /// Uploads the draft's tensors (matrices bf16 or OTF-Q8, norms f32); codebooks stay with the host selector.
         pub fn init(a: std.mem.Allocator, e: *E, k: *K, g: *const dw.Graph, streams: usize) !*Self {
@@ -123,6 +130,31 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             o.caches = try a.alloc(Cache, streams);
             errdefer a.free(o.caches);
             for (o.caches) |*x| x.* = .{ .keys = &.{}, .values = &.{} };
+            o.time_on = @import("sys").getenv("TF_QWEN4_DFLASH_TIME") != null;
+            if (e.model.head.params.format == .bf16 and e.model.head.params.n == c.vocab and e.model.head.params.k == c.hidden) {
+                if (@import("sys").getenv("TF_QWEN4_DFLASH_VOCAB")) |raw| {
+                    if (!std.mem.eql(u8, raw, "0") and raw.len > 0) {
+                        const vcap: u32 = if (std.mem.eql(u8, raw, "stock")) 0 else (std.fmt.parseInt(u32, raw, 10) catch 0);
+                        const pv = @import("../dflash/pruned_vocab.zig");
+                        if (pv.select(c.vocab, vcap)) |plan| {
+                            const row_bytes = @as(usize, c.hidden) * 2;
+                            const total_bytes = try std.math.mul(usize, plan.width, row_bytes);
+                            const buf = try o.own(try e.backend.allocate(total_bytes));
+                            var dst_row: usize = 0;
+                            for (plan.spans) |span| {
+                                const cnt = span[1] - span[0];
+                                if (cnt == 0) continue;
+                                try e.backend.copy(buf, dst_row * row_bytes, e.model.head.weight, @as(usize, span[0]) * row_bytes, @as(usize, cnt) * row_bytes);
+                                dst_row += cnt;
+                            }
+                            const pp: wo.Params = .{ .rows = 1, .n = @intCast(plan.width), .k = @intCast(c.hidden), .format = .bf16, .group = 64, .scale_kind = .bf16 };
+                            o.pruned_head = .{ .weight = buf, .scales = dummy, .biases = dummy, .params = pp };
+                            o.pruned_plan = plan;
+                            std.log.info("Qwen4 DFlash2 pruned draft head: {d}/{d} rows ({d:.1} MiB BF16)", .{ plan.width, c.vocab, @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0) });
+                        }
+                    }
+                }
+            }
             o.scratch = try Scratch.open(e.backend, scratchBytes(c), std.math.maxInt(u64));
             return o;
         }
@@ -417,6 +449,10 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             if (comptime has_quant) if (o.head_quant and try o.k.headTopk(in, o.c.topk)) {
                 return .{ .logits = .{ .handle = fused_head_handle, .rows = @intCast(in.rows), .width = o.c.vocab, .stride = o.c.vocab, .dtype = .bf16 } };
             };
+            if (o.pruned_head) |ph| {
+                const lv = try o.view(try o.projectMatrix(ph, in));
+                return .{ .logits = lv, .token_ids = .{ .handle = fused_head_handle - 1, .rows = 1, .width = lv.width, .stride = lv.width, .dtype = .u32 } };
+            }
             return .{ .logits = try o.view(try o.projectMatrix(o.e.model.head, in)) };
         }
         /// The frame's work is submitted, then each row's top-k and its selector projection are read back.
@@ -426,9 +462,12 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             const logits: ?T = if (fused) null else try o.get(h.logits);
             const hidden = try o.get(projected);
             const rows: usize = if (logits) |l| l.rows else h.logits.rows;
-            if (h.token_ids != null or hidden.width != c.rank or hidden.rows != rows) return error.DraftOperatorShape;
+            if ((h.token_ids != null and o.pruned_plan == null) or hidden.width != c.rank or hidden.rows != rows) return error.DraftOperatorShape;
             if (fused and (rows == 0 or h.logits.width != c.vocab)) return error.DraftOperatorShape;
+            const monoNs = struct { fn now() u64 { var ts: std.os.linux.timespec = undefined; _ = std.os.linux.clock_gettime(.MONOTONIC, &ts); return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec)); } }.now;
+            const t0: u64 = if (o.time_on) monoNs() else 0;
             try o.submit();
+            const t1: u64 = if (o.time_on) monoNs() else 0;
             var out: op.Lattice = .{ .gpa = o.a, .depth = @intCast(rows), .topk = c.topk, .rank = c.rank, .candidates = try o.a.alloc(u32, rows * c.topk), .unary = undefined, .projected = undefined };
             errdefer o.a.free(out.candidates);
             out.unary = try o.a.alloc(f32, out.candidates.len);
@@ -439,10 +478,23 @@ pub fn Ops(comptime E: type, comptime K: type) type {
                 try o.k.readHeadTopk(rows, c.topk, out.candidates, out.unary);
             } else {
                 try o.k.topk(logits.?, c.topk, out.candidates, out.unary);
+                if (o.pruned_plan) |plan| { for (out.candidates) |*cid| { cid.* = try plan.token(cid.*); } }
             }
+            const t2: u64 = if (o.time_on) monoNs() else 0;
             const raw = try o.a.alloc(u16, out.projected.len);
             defer o.a.free(raw);
             try o.e.backend.read(hidden.buffer, hidden.offset, std.mem.sliceAsBytes(raw));
+            if (o.time_on) {
+                const t3: u64 = monoNs();
+                o.time_submit_ns +%= @intCast(t1 - t0);
+                o.time_topk_ns +%= @intCast(t2 - t1);
+                o.time_d2h_ns +%= @intCast(t3 - t2);
+                o.time_n += 1;
+                if (o.time_n % 50 == 0) {
+                    const f: f64 = @floatFromInt(o.time_n);
+                    std.log.info("DFLASH_TIME n={d}: submit={d:.2}ms topk+gpu={d:.2}ms d2h={d:.2}ms", .{ o.time_n, @as(f64, @floatFromInt(o.time_submit_ns)) / f / 1e6, @as(f64, @floatFromInt(o.time_topk_ns)) / f / 1e6, @as(f64, @floatFromInt(o.time_d2h_ns)) / f / 1e6 });
+                }
+            }
             for (out.projected, raw) |*f, r| f.* = @bitCast(@as(u32, r) << 16);
             var hash: std.hash.Wyhash = .init(o.digest);
             for ([_][]const u8{ std.mem.sliceAsBytes(out.candidates), std.mem.sliceAsBytes(out.unary), std.mem.sliceAsBytes(raw) }) |bytes| hash.update(bytes);

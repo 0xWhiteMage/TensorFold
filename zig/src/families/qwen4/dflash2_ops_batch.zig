@@ -75,7 +75,7 @@ pub fn lattices(
     const T = Self.T;
     const K = @TypeOf(o.k.*);
     const fused = (comptime has_quant) and h.logits.handle == fused_head_handle;
-    if (fused or h.token_ids != null or block < 2 or out.len == 0 or out.len > o.batch_caches.len) {
+    if (fused or (h.token_ids != null and o.pruned_plan == null) or block < 2 or out.len == 0 or out.len > o.batch_caches.len) {
         return error.DraftOperatorShape;
     }
     const logits = try o.get(h.logits);
@@ -112,6 +112,9 @@ pub fn lattices(
         try o.k.topkBatch(sub_logits[0..out.len], c.topk, ids_slices[0..out.len], vals_slices[0..out.len]);
     } else {
         for (0..out.len) |idx| try o.k.topk(sub_logits[idx], c.topk, ids_slices[idx], vals_slices[idx]);
+    }
+    if (o.pruned_plan) |plan| {
+        for (out) |*slot| { for (slot.candidates) |*cid| { cid.* = try plan.token(cid.*); } }
     }
     if (out.len == 1) {
         const raw = try o.a.alloc(u16, depth * c.rank);
