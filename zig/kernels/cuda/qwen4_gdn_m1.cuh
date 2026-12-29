@@ -1,4 +1,5 @@
 // Multi-block M=1 GDN decode (NV x 8 blocks, float4 state I/O): 0-ULP bit-exact with qwen4_gdn_chain for rows=1.
+#pragma once
 
 static __device__ __forceinline__ float qwen4_m1_conv_act(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
