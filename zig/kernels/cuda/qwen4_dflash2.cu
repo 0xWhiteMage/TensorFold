@@ -55,3 +55,79 @@ extern "C" __global__ void tf_q4d2_heads(const uint16_t* __restrict__ src, Q4d2H
   for (uint32_t d = threadIdx.x; d < a.dim; d += blockDim.x)
     dst[((size_t)h * a.n + i) * a.dim + d] = src[((size_t)row * a.heads + h) * a.dim + d];
 }
+
+// FP8 e4m3 quantization for the DFlash2 draft's weight-only FP8G prototype. One thread owns one
+// per-row 64-input scale tile or one code, so the kernels need no block cooperation and also run in the CPU harness.
+
+// Round a float to finite e4m3 with round-to-nearest-even mantissa rounding and saturation at +/-448.
+Q4D2 uint8_t q4d2_e4m3(float x) {
+  const uint32_t u = __float_as_uint(x);
+  const uint32_t sign = (u >> 31) << 7;
+  const uint32_t bits = u & 0x7fffffffu;
+  if (bits >= 0x7f800000u) return static_cast<uint8_t>(sign | 0x7f);  // NaN and infinities stay invalid
+  const float ax = __uint_as_float(bits);
+  if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7e);
+  if (ax < 0.015625f) {  // below the minimum normal, quantum 2^-9
+    const int q = static_cast<int>(rintf(ax * 512.0f));
+    if (q >= 8) return static_cast<uint8_t>(sign | 0x08);
+    return static_cast<uint8_t>(sign | static_cast<uint32_t>(q));
+  }
+  int exponent = static_cast<int>(bits >> 23) - 127;
+  const uint32_t mantissa = bits & 0x7fffffu;
+  uint32_t kept = mantissa >> 20;
+  const uint32_t round_bit = (mantissa >> 19) & 1u;
+  const uint32_t sticky = mantissa & 0x7ffffu;
+  if (round_bit != 0u && (sticky != 0u || (kept & 1u) != 0u)) kept += 1u;
+  if (kept == 8u) {
+    kept = 0;
+    exponent += 1;
+  }
+  // Inputs below 448 have exponent at most 8, whose finite encodings reach 448; the exponent-8
+  // values are valid, not saturation. Inputs at or above 448 returned before this point.
+  return static_cast<uint8_t>(sign | static_cast<uint32_t>((exponent + 7) << 3) | kept);
+}
+
+// Per-row 64-input scales for BF16 rows [n,k]: scales[n,k/64], the multiplicative dequant scale.
+extern "C" __global__ void tf_q4d2_fp8_scales(const uint16_t* __restrict__ w, int n, int k, float* __restrict__ scales) {
+  const int groups = k / 64;
+  const int tiles = n * groups;
+  const int tile = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (tile >= tiles) return;
+  const int row = tile / groups;
+  const int c0 = (tile - row * groups) * 64;
+  const uint16_t* at = w + static_cast<size_t>(row) * k + c0;
+  float maxabs = 0.0f;
+  bool bad = false;
+  for (int c = 0; c < 64; ++c) {
+    const float x = q4d2_f(at[c]);
+    const float ax = fabsf(x);
+    if (!(ax <= 3.4028234663852886e38f)) bad = true;
+    if (ax > maxabs) maxabs = ax;
+  }
+  scales[tile] = bad ? -1.0f : (maxabs > 0.0f ? maxabs / 448.0f : 1.0f);
+}
+
+// Raw e4m3 codes [n,k] from BF16 rows and the scales above.
+extern "C" __global__ void tf_q4d2_fp8_encode(const uint16_t* __restrict__ w, const float* __restrict__ scales,
+                                              uint8_t* __restrict__ codes, int n, int k) {
+  const long long total = static_cast<long long>(n) * k;
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int row = static_cast<int>(i / k);
+  const int col = static_cast<int>(i - static_cast<long long>(row) * k);
+  const float scale = scales[row * (k / 64) + col / 64];
+  codes[i] = q4d2_e4m3(q4d2_f(w[i]) / scale);
+}
+
+// fp32 scales into qmmf's [npad/64][k/64][64] tile order, rows past n one.
+extern "C" __global__ void tf_q4d2_fp8_pack_scales(const float* __restrict__ scales, float* __restrict__ out,
+                                                   int n, int k, long long total) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int c = static_cast<int>(i % 64);
+  const int kg = k / 64;
+  const int g = static_cast<int>((i / 64) % kg);
+  const long long t = i / (64 * static_cast<long long>(kg));
+  const long long row = t * 64 + c;
+  out[i] = row < n ? scales[row * kg + g] : 1.0f;
+}

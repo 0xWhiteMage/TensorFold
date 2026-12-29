@@ -21,15 +21,41 @@ comptime {
 }
 /// Optional workspace reserved only when `TF_QWEN4_DFLASH_CUBLAS=1`.
 pub const lt_workspace_bytes: usize = 32 << 20;
+/// Qwen4's stock vocabulary/hidden pair is the only large head this prototype charges explicitly.
+pub const fp8_head_rows: usize = 248320;
+pub const fp8_head_hidden: usize = 2048;
+/// Persistent qmmf split-K workspace reserved only when `TF_QWEN4_DFLASH_FP8=1`.
+pub const fp8_workspace_bytes: usize = 16 << 20;
+fn fp8Padded(n: usize) usize {
+    return (n + 127) / 128 * 128;
+}
+/// Packed FP8G weight bytes: one e4m3 code per input plus one fp32 scale per output row and 64-input group.
+pub fn fp8PackedBytes(n: usize, k: usize) usize {
+    return fp8Padded(n) * k + fp8Padded(n) * (k / 64) * 4;
+}
+/// Temporary unpadded quantization input bytes held beside one packed output during startup conversion.
+pub fn fp8QuantTmpBytes(n: usize, k: usize) usize {
+    return n * k + n * (k / 64) * 4;
+}
 /// Upper bound charged beside the engine, including the largest per-call RoPE table.
 pub const device_bytes = small_bytes + hk.rope_table.max_bytes;
+/// Admission charge for the kernel buffers, plus optional workspaces. FP8 layer weights replace their BF16 copies;
+/// the quantized target-head copy is additive, so the stock head and the split-K workspace are charged here.
+pub fn deviceBytesForOptions(lt_enabled: bool, fp8_enabled: bool) usize {
+    return device_bytes + (if (lt_enabled) lt_workspace_bytes else 0) +
+        (if (fp8_enabled) fp8PackedBytes(fp8_head_rows, fp8_head_hidden) + fp8QuantTmpBytes(fp8_head_rows, fp8_head_hidden) + fp8_workspace_bytes else 0);
+}
 /// Admission charge for the kernel buffers, plus the cuBLASLt workspace when `lt_enabled` is true.
 pub fn deviceBytesFor(lt_enabled: bool) usize {
-    return device_bytes + (if (lt_enabled) lt_workspace_bytes else 0);
+    return deviceBytesForOptions(lt_enabled, false);
 }
-/// Admission charge read from `TF_QWEN4_DFLASH_CUBLAS` (default off; malformed values fail in `load`).
+/// Admission charge read from the DFlash2 environment (defaults off; malformed values fail in `load`).
 pub fn deviceBytes() usize {
-    return deviceBytesFor(@import("sys").environment.read(bool, "TF_QWEN4_DFLASH_CUBLAS", false) catch false);
+    const sys_env = @import("sys").environment;
+    return deviceBytesForOptions(
+        sys_env.read(bool, "TF_QWEN4_DFLASH_CUBLAS", false) catch false,
+        sys_env.read(bool, "TF_QWEN4_DFLASH_FP8", false) catch false,
+    );
 }
 
 pub fn Kernels(comptime C: type) type {
@@ -38,6 +64,10 @@ pub fn Kernels(comptime C: type) type {
     const T = Scratch.Tensor;
     return struct {
         const Self = @This();
+        const qmmf_supported = @hasDecl(C, "qmmf") and @hasDecl(C, "modelopt") and @hasDecl(C, "fp8");
+        const QWeight = if (qmmf_supported) C.qmmf.Weight else struct {};
+        const QMat = struct { codes: B.Buffer, scales: B.Buffer, weight: QWeight, n: u32, k: u32 };
+        const quant_head_key: usize = std.math.maxInt(usize) - 11;
         pub const Attend_ = hk.Attend(T, B.Buffer);
         /// qwen4_dflash2's image, inkling2_dflash2's (top-16), and inkling2_rows's (tiled bf16 multi-row dots).
         pub const Images = struct { draft: []const u8, topk: []const u8, rows: []const u8 };
@@ -51,6 +81,9 @@ pub fn Kernels(comptime C: type) type {
         heads_fn: C.Function,
         topk_fn: C.Function,
         rows_fn: C.Function,
+        fp8_scales_fn: C.Function = undefined,
+        fp8_encode_fn: C.Function = undefined,
+        fp8_pack_scales_fn: C.Function = undefined,
         norms: C.norms.Norms,
         attention: C.block_attention.BlockAttention,
         small: B.Buffer,
@@ -65,10 +98,24 @@ pub fn Kernels(comptime C: type) type {
         lt_keys: if (@hasDecl(C, "cublaslt")) [32][3]u64 else void = if (@hasDecl(C, "cublaslt")) undefined else {},
         lt_plans: if (@hasDecl(C, "cublaslt")) [32]?C.cublaslt.Linear else void = if (@hasDecl(C, "cublaslt")) @splat(null) else {},
         lt_count: usize = 0,
+        fp8_on: bool = false,
+        q_lane: if (qmmf_supported) ?C.qmmf.Lane else void = if (qmmf_supported) null else {},
+        q_packer: if (qmmf_supported) ?C.modelopt.Packer else void = if (qmmf_supported) null else {},
+        q_part: ?B.Buffer = null,
+        q_tmp_codes: ?B.Buffer = null,
+        q_tmp_scales: ?B.Buffer = null,
+        q_mats: std.AutoHashMapUnmanaged(usize, QMat) = .empty,
+        q_allocs: std.ArrayList(B.Buffer) = .empty,
+        q_part_need: usize = 0,
+        q_head: bool = false,
         pub fn load(a: std.mem.Allocator, b: *B, images: Images) !*Self {
             try b.enter();
             const lt_enabled = if (comptime @hasDecl(C, "cublaslt"))
                 try @import("sys").environment.read(bool, "TF_QWEN4_DFLASH_CUBLAS", false)
+            else
+                false;
+            const fp8_enabled = if (comptime qmmf_supported)
+                try @import("sys").environment.read(bool, "TF_QWEN4_DFLASH_FP8", false)
             else
                 false;
             const k = try a.create(Self);
@@ -85,7 +132,34 @@ pub fn Kernels(comptime C: type) type {
             errdefer attention.unload();
             const small = try b.allocate(small_bytes);
             errdefer b.release(small);
-            k.* = .{ .a = a, .b = b, .draft = draft, .topk_module = topk_module, .rows_module = rows_module, .conv_fn = try draft.function("tf_q4d2_conv"), .rope_fn = try draft.function("tf_q4d2_rope"), .heads_fn = try draft.function("tf_q4d2_heads"), .topk_fn = try topk_module.function("tf_ink2_df2_topk16"), .rows_fn = try rows_module.function("tf_ink2_rowdot_tiles_bf16_staged"), .norms = norms, .attention = attention, .small = small };
+            k.* = .{
+                .a = a,
+                .b = b,
+                .draft = draft,
+                .topk_module = topk_module,
+                .rows_module = rows_module,
+                .conv_fn = try draft.function("tf_q4d2_conv"),
+                .rope_fn = try draft.function("tf_q4d2_rope"),
+                .heads_fn = try draft.function("tf_q4d2_heads"),
+                .topk_fn = try topk_module.function("tf_ink2_df2_topk16"),
+                .rows_fn = try rows_module.function("tf_ink2_rowdot_tiles_bf16_staged"),
+                .fp8_scales_fn = if (comptime qmmf_supported) try draft.function("tf_q4d2_fp8_scales") else undefined,
+                .fp8_encode_fn = if (comptime qmmf_supported) try draft.function("tf_q4d2_fp8_encode") else undefined,
+                .fp8_pack_scales_fn = if (comptime qmmf_supported) try draft.function("tf_q4d2_fp8_pack_scales") else undefined,
+                .norms = norms,
+                .attention = attention,
+                .small = small,
+            };
+            if (comptime qmmf_supported) if (fp8_enabled) {
+                var lane = try C.qmmf.Lane.load(b.driver, @intCast((try b.driver.currentCapability()) / 10));
+                errdefer lane.unload();
+                var packer = try C.modelopt.Packer.load(b.driver);
+                errdefer packer.unload();
+                k.q_lane = lane;
+                k.q_packer = packer;
+                k.fp8_on = true;
+                std.log.info("Qwen4 CUDA DFlash2: weight-only FP8G draft projection enabled (qmmf)", .{});
+            };
             if (comptime @hasDecl(C, "cublaslt")) if (lt_enabled) {
                 if (C.cublaslt.Library.open()) |lib| {
                     var opened = lib;
@@ -101,6 +175,15 @@ pub fn Kernels(comptime C: type) type {
         }
         pub fn deinit(k: *Self) void {
             k.b.drain() catch {};
+            if (comptime qmmf_supported) {
+                k.clearQuant();
+                k.q_mats.deinit(k.a);
+                k.q_allocs.deinit(k.a);
+                if (k.q_packer) |*p| p.unload();
+                k.q_packer = null;
+                if (k.q_lane) |*l| l.unload();
+                k.q_lane = null;
+            }
             if (comptime @hasDecl(C, "cublaslt")) {
                 for (0..k.lt_count) |i| {
                     if (k.lt_plans[i]) |*plan| plan.deinit();
@@ -186,6 +269,162 @@ pub fn Kernels(comptime C: type) type {
             try k.launch(k.rows_fn, @intCast((x.rows + 31) / 32), @intCast((n + 15) / 16), 256, &args);
             return y;
         }
+
+        pub fn quantActive(k: *const Self) bool {
+            return k.fp8_on;
+        }
+        /// CUDA kernels are stream-ordered, so quantization needs no explicit frame begin.
+        pub fn beginQuant(_: *Self) !void {}
+        /// CUDA work cannot be cancelled once queued; drain before any quantization buffer is released.
+        pub fn abortQuant(k: *Self) void {
+            k.b.drain() catch {};
+        }
+        fn ownQuant(k: *Self, buf: B.Buffer) !B.Buffer {
+            errdefer k.b.release(buf);
+            try k.q_allocs.append(k.a, buf);
+            return buf;
+        }
+        fn freeQuantTmp(k: *Self) void {
+            if (k.q_tmp_codes) |buf| k.b.release(buf);
+            k.q_tmp_codes = null;
+            if (k.q_tmp_scales) |buf| k.b.release(buf);
+            k.q_tmp_scales = null;
+        }
+        /// Quantization reuses one raw-code/scale workspace. Grow it only after prior stream work has finished.
+        fn ensureQuantTmp(k: *Self, code_bytes: usize, scale_bytes: usize) !void {
+            const have_codes = if (k.q_tmp_codes) |buf| buf.len else 0;
+            const have_scales = if (k.q_tmp_scales) |buf| buf.len else 0;
+            if (have_codes >= code_bytes and have_scales >= scale_bytes) return;
+            try k.b.drain();
+            if (have_codes < code_bytes) {
+                if (k.q_tmp_codes) |buf| k.b.release(buf);
+                k.q_tmp_codes = try k.b.allocate(code_bytes);
+            }
+            if (have_scales < scale_bytes) {
+                if (k.q_tmp_scales) |buf| k.b.release(buf);
+                k.q_tmp_scales = try k.b.allocate(scale_bytes);
+            }
+        }
+        pub fn finishQuant(k: *Self) !void {
+            if (comptime qmmf_supported) {
+                if (k.fp8_on and k.q_part_need > 0 and k.q_part == null) {
+                    if (k.q_part_need > fp8_workspace_bytes) return error.DraftOperatorShape;
+                    k.q_part = try k.b.allocate(fp8_workspace_bytes);
+                }
+                try k.b.drain();
+                freeQuantTmp(k);
+            }
+        }
+        pub fn clearQuant(k: *Self) void {
+            k.b.drain() catch {};
+            for (k.q_allocs.items) |buf| k.b.release(buf);
+            k.q_allocs.clearRetainingCapacity();
+            k.q_mats.clearRetainingCapacity();
+            if (k.q_part) |buf| k.b.release(buf);
+            k.q_part = null;
+            freeQuantTmp(k);
+            k.q_part_need = 0;
+            k.q_head = false;
+        }
+
+        /// Quantize one BF16 matrix into qmmf's per-row group-scaled FP8G lane layout on the serving stream.
+        pub fn quantizeMatrix(k: *Self, key: usize, src: B.Buffer, n: u32, cols: u32) !bool {
+            if (comptime !qmmf_supported) return false;
+            if (!k.fp8_on or k.q_lane == null or k.q_packer == null) return false;
+            if (n == 0 or cols == 0 or cols % 64 != 0 or n > std.math.maxInt(u32) - 127) return false;
+            const rows: usize = n;
+            const width: usize = cols;
+            const elements = std.math.mul(usize, rows, width) catch return false;
+            const weight_bytes = std.math.mul(usize, elements, 2) catch return false;
+            if (src.len < weight_bytes) return error.DraftOperatorShape;
+            const scale_count = std.math.mul(usize, rows, width / 64) catch return false;
+            const padded_rows = fp8Padded(rows);
+            const packed_code_bytes = std.math.mul(usize, padded_rows, width) catch return false;
+            const packed_scale_count = std.math.mul(usize, padded_rows, width / 64) catch return false;
+            const packed_scale_bytes = std.math.mul(usize, packed_scale_count, 4) catch return false;
+            if (packed_code_bytes == 0 or packed_scale_bytes == 0) return false;
+            if ((scale_count + 255) / 256 > std.math.maxInt(u32) or (elements + 255) / 256 > std.math.maxInt(u32) or (packed_scale_count + 255) / 256 > std.math.maxInt(u32)) return false;
+            const lane = k.q_lane.?;
+            const shape_view = C.fp8.weight(0, 0, rows, width);
+            if (lane.partBytes(128, shape_view) > fp8_workspace_bytes) return false;
+            try k.ensureQuantTmp(elements, scale_count * 4);
+            const codes = try k.ownQuant(try k.b.allocate(packed_code_bytes));
+            const scales = try k.ownQuant(try k.b.allocate(packed_scale_bytes));
+            const tmp_codes = k.q_tmp_codes.?;
+            const tmp_scales = k.q_tmp_scales.?;
+
+            var scale_args: C.Args = .{};
+            scale_args.add(src.ptr);
+            scale_args.add(@as(i32, @intCast(rows)));
+            scale_args.add(@as(i32, @intCast(width)));
+            scale_args.add(tmp_scales.ptr);
+            try k.launch(k.fp8_scales_fn, @intCast((scale_count + 255) / 256), 1, 256, &scale_args);
+
+            var encode_args: C.Args = .{};
+            encode_args.add(src.ptr);
+            encode_args.add(tmp_scales.ptr);
+            encode_args.add(tmp_codes.ptr);
+            encode_args.add(@as(i32, @intCast(rows)));
+            encode_args.add(@as(i32, @intCast(width)));
+            try k.launch(k.fp8_encode_fn, @intCast((elements + 255) / 256), 1, 256, &encode_args);
+
+            try k.q_packer.?.fp8Lane(k.b.stream, tmp_codes.ptr, codes.ptr, rows, width);
+
+            var pack_args: C.Args = .{};
+            pack_args.add(tmp_scales.ptr);
+            pack_args.add(scales.ptr);
+            pack_args.add(@as(i32, @intCast(rows)));
+            pack_args.add(@as(i32, @intCast(width)));
+            pack_args.add(@as(i64, @intCast(packed_scale_count)));
+            try k.launch(k.fp8_pack_scales_fn, @intCast((packed_scale_count + 255) / 256), 1, 256, &pack_args);
+
+            const weight = C.fp8.weight(codes.ptr, scales.ptr, rows, width);
+            try k.q_mats.put(k.a, key, .{ .codes = codes, .scales = scales, .weight = weight, .n = n, .k = cols });
+            k.q_part_need = @max(k.q_part_need, lane.partBytes(128, weight));
+            return true;
+        }
+
+        /// Quantize the target head for a plain FP8 projection. Unlike Metal's fused path, selection still uses
+        /// the existing top-k kernel after `projectHead`; `headTopk` below deliberately stays false.
+        pub fn quantizeHead(k: *Self, src: B.Buffer, n: u32, cols: u32, max_rows: u32, max_topk: u32) !bool {
+            if (comptime !qmmf_supported) return false;
+            if (max_rows == 0 or max_rows > 128 or max_topk == 0 or max_topk > 16) return false;
+            const ok = try k.quantizeMatrix(quant_head_key, src, n, cols);
+            if (ok) k.q_head = true;
+            return ok;
+        }
+
+        fn projectQMat(k: *Self, mat: QMat, x: T, scratch: *Scratch) !T {
+            if (comptime !qmmf_supported) return error.DraftOperatorShape;
+            if (x.kind != .bf16 or x.rows == 0 or x.rows > 128 or x.width != mat.k) return error.DraftOperatorShape;
+            if (addr(x) % 16 != 0 or mat.codes.ptr % 16 != 0) return error.DraftOperatorShape;
+            const y = try scratch.take(x.rows, mat.n, .bf16);
+            const lane = k.q_lane orelse return error.DraftOperatorShape;
+            const need = lane.partBytes(x.rows, mat.weight);
+            if (need > fp8_workspace_bytes) return error.DraftOperatorShape;
+            const part = if (need == 0) 0 else (k.q_part orelse return error.DraftOperatorShape).ptr;
+            try lane.matmul(k.b.stream, addr(x), x.width, x.rows, mat.weight, addr(y), part);
+            return y;
+        }
+        pub fn projectQuant(k: *Self, key: usize, x: T, scratch: *Scratch) !?T {
+            if (comptime !qmmf_supported) return null;
+            const mat = k.q_mats.get(key) orelse return null;
+            return try k.projectQMat(mat, x, scratch);
+        }
+        pub fn projectHead(k: *Self, x: T, scratch: *Scratch) !?T {
+            if (comptime !qmmf_supported) return null;
+            if (!k.q_head) return null;
+            const mat = k.q_mats.get(quant_head_key) orelse return null;
+            return try k.projectQMat(mat, x, scratch);
+        }
+        /// The first CUDA FP8 prototype intentionally does not fuse head selection into projection.
+        pub fn headTopk(_: *Self, _: T, _: u32) !bool {
+            return false;
+        }
+        pub fn readHeadTopk(_: *Self, _: usize, _: u32, _: []u32, _: []f32) !void {
+            return error.DraftOperatorShape;
+        }
+
         pub fn rope(k: *Self, x: T, positions: []const u64, heads: u32, dim: u32, theta: f64, y: T) !void {
             if (heads == 0 or dim == 0 or x.rows == 0 or x.width != @as(usize, heads) * dim or positions.len != x.rows or x.rows > 128 or dim % 2 != 0 or dim > 512 or x.kind != .bf16 or y.kind != .bf16 or y.rows != x.rows or y.width != x.width) return error.DraftOperatorShape;
             var pos: [128]i32 = undefined;

@@ -94,13 +94,16 @@ test "Qwen4 DFlash2 budget: the pruned draft-head copy is charged in admission" 
     var graph = try store.graph(a);
     defer graph.deinit();
     const full = ops_.deviceBytes(&graph, 1);
-    try t.expectEqual(@as(usize, 0), ops_.prunedHeadBytes(graph.config.vocab, graph.config.hidden));
+    try t.expectEqual(@as(usize, 0), ops_.prunedHeadBytes(graph.config.vocab, graph.config.hidden, true));
     try t.expectEqual(@as(c_int, 0), sys.env.setenv(env_name, "32", 1));
     const pruned = @as(usize, 32) * graph.config.hidden * 2;
-    try t.expectEqual(pruned, ops_.prunedHeadBytes(graph.config.vocab, graph.config.hidden));
+    try t.expectEqual(pruned, ops_.prunedHeadBytes(graph.config.vocab, graph.config.hidden, true));
+    try t.expectEqual(@as(usize, 0), ops_.prunedHeadBytes(graph.config.vocab, graph.config.hidden, false));
     try t.expectEqual(full + pruned, ops_.deviceBytes(&graph, 1));
+    try t.expectEqual(full, ops_.deviceBytesHead(&graph, 1, false));
     try t.expectEqual(@as(c_int, 0), sys.env.setenv(env_name, "98592", 1));
-    try t.expectEqual(@as(usize, 403_832_832), ops_.prunedHeadBytes(248320, 2048));
+    try t.expectEqual(@as(usize, 403_832_832), ops_.prunedHeadBytes(248320, 2048, true));
+    try t.expectEqual(@as(usize, 0), ops_.prunedHeadBytes(248320, 2048, false));
     try t.expectEqual(@as(c_int, 0), sys.env.setenv(env_name, "0", 1));
     try t.expectEqual(full, ops_.deviceBytes(&graph, 1));
 }

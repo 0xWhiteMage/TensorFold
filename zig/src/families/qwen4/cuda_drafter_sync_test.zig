@@ -7,12 +7,33 @@ const cfg = @import("config.zig");
 const op = @import("qwen27_dflash").operators;
 const dcfg = @import("qwen27_dflash").config;
 const batch_ops = @import("dflash2_ops_batch.zig");
+const dflash2_ops = @import("dflash2_ops.zig");
 const support = @import("engine_test.zig");
 const mtp_fx = @import("mtp_drafter_test.zig");
 
 const MockCuda = struct {
-    pub const Driver = struct {};
-    pub const Module = void;
+    pub const Driver = struct {
+        pub fn currentCapability(_: *const @This()) !u32 {
+            return 121;
+        }
+    };
+    pub const Module = struct {
+        pub fn load(_: *const Driver, _: []const u8) !@This() {
+            return .{};
+        }
+        pub fn unload(_: *@This()) void {}
+        pub fn function(_: @This(), name: [:0]const u8) !Function {
+            if (std.mem.eql(u8, name, "tf_q4d2_conv")) return 1;
+            if (std.mem.eql(u8, name, "tf_q4d2_rope")) return 2;
+            if (std.mem.eql(u8, name, "tf_q4d2_heads")) return 3;
+            if (std.mem.eql(u8, name, "tf_ink2_df2_topk16")) return 7;
+            if (std.mem.eql(u8, name, "tf_ink2_rowdot_tiles_bf16_staged")) return 8;
+            if (std.mem.eql(u8, name, "tf_q4d2_fp8_scales")) return 10;
+            if (std.mem.eql(u8, name, "tf_q4d2_fp8_encode")) return 11;
+            if (std.mem.eql(u8, name, "tf_q4d2_fp8_pack_scales")) return 12;
+            return error.Invalid;
+        }
+    };
     pub const Function = u8;
     pub const Stream = struct {
         d: *const Driver,
@@ -26,14 +47,71 @@ const MockCuda = struct {
         pub fn makeCurrent(_: @This()) !void {}
     };
     pub const norms = struct {
-        pub const Norms = void;
+        pub const Norms = struct {
+            pub fn load(_: *const Driver) !@This() {
+                return .{};
+            }
+            pub fn unload(_: *@This()) void {}
+        };
     };
     pub const block_attention = struct {
         pub const BlockAttention = struct {
+            pub fn load(_: *const Driver) !@This() {
+                return .{};
+            }
+            pub fn unload(_: *@This()) void {}
             pub fn run(_: @This(), _: Stream, _: u64, _: u64, _: u64, table: u64, lens: u64, _: u64, _: anytype) !void {
                 last_table_ptr = table;
                 last_lens_ptr = lens;
                 attn_runs += 1;
+            }
+        };
+    };
+    pub const fp8 = struct {
+        pub fn weight(codes: u64, scales: u64, n: usize, k: usize) qmmf.Weight {
+            return .{ .codes = codes, .scales = scales, .n = @intCast(n), .k = @intCast(k), .npad = @intCast((n + 127) / 128 * 128) };
+        }
+    };
+    pub const qmmf = struct {
+        pub const Weight = struct {
+            mode: enum { fp8g } = .fp8g,
+            codes: u64,
+            scales: u64,
+            n: u32,
+            k: u32,
+            npad: u32,
+            scale: f32 = 1.0,
+        };
+        pub const Lane = struct {
+            pub fn load(_: *const Driver, major: u32) !@This() {
+                if (major != 12) return error.Invalid;
+                lane_loads += 1;
+                return .{};
+            }
+            pub fn unload(_: *@This()) void {
+                lane_unloads += 1;
+            }
+            pub fn partBytes(_: @This(), m: usize, w: Weight) usize {
+                return if (m == 0 or w.n == 0) 0 else 4096;
+            }
+            pub fn matmul(_: @This(), _: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, part: u64) !void {
+                matmul_calls += 1;
+                last_matmul = .{ .x = x, .ldx = ldx, .m = m, .n = w.n, .k = w.k, .npad = w.npad, .y = y, .part = part };
+            }
+        };
+    };
+    pub const modelopt = struct {
+        pub const Packer = struct {
+            pub fn load(_: *const Driver) !@This() {
+                packer_loads += 1;
+                return .{};
+            }
+            pub fn unload(_: *@This()) void {
+                packer_unloads += 1;
+            }
+            pub fn fp8Lane(_: *const @This(), _: Stream, src: u64, out: u64, n: usize, k: usize) !void {
+                fp8_pack_calls += 1;
+                last_fp8_pack = .{ .src = src, .out = out, .n = n, .k = k };
             }
         };
     };
@@ -49,6 +127,14 @@ const MockCuda = struct {
     var last_lens_ptr: u64 = 0;
     var inject_bad_id: ?u32 = null;
     var inject_nan: bool = false;
+    var lane_loads: usize = 0;
+    var lane_unloads: usize = 0;
+    var packer_loads: usize = 0;
+    var packer_unloads: usize = 0;
+    var fp8_pack_calls: usize = 0;
+    var matmul_calls: usize = 0;
+    var last_fp8_pack: struct { src: u64 = 0, out: u64 = 0, n: usize = 0, k: usize = 0 } = .{};
+    var last_matmul: struct { x: u64 = 0, ldx: usize = 0, m: usize = 0, n: u32 = 0, k: u32 = 0, npad: u32 = 0, y: u64 = 0, part: u64 = 0 } = .{};
 
     fn reset() void {
         syncs = 0;
@@ -61,6 +147,14 @@ const MockCuda = struct {
         last_lens_ptr = 0;
         inject_bad_id = null;
         inject_nan = false;
+        lane_loads = 0;
+        lane_unloads = 0;
+        packer_loads = 0;
+        packer_unloads = 0;
+        fp8_pack_calls = 0;
+        matmul_calls = 0;
+        last_fp8_pack = .{};
+        last_matmul = .{};
     }
 
     pub const DeviceBuffer = struct {
@@ -154,7 +248,7 @@ test "Qwen4 DFlash2 CUDA topkBatch: coalesces single, paired, and chunked reads 
     var drv: MockCuda.Driver = .{};
     const ctx: MockCuda.Context = .{ .d = &drv };
     var be: B = .{ .driver = &drv, .stream = .{ .d = &drv }, .context = &ctx };
-    var k: K = .{ .a = a, .b = &be, .draft = {}, .topk_module = {}, .rows_module = {}, .conv_fn = 1, .rope_fn = 2, .heads_fn = 3, .topk_fn = 7, .rows_fn = 8, .norms = {}, .attention = .{}, .small = try be.allocate(4096) };
+    var k: K = .{ .a = a, .b = &be, .draft = .{}, .topk_module = .{}, .rows_module = .{}, .conv_fn = 1, .rope_fn = 2, .heads_fn = 3, .topk_fn = 7, .rows_fn = 8, .norms = .{}, .attention = .{}, .small = try be.allocate(4096) };
     defer be.release(k.small);
 
     // Single stream: 1 sync + 1 download (was 2).
@@ -217,7 +311,7 @@ test "Qwen4 DFlash2 CUDA attend: coalesces table and lens upload into one write"
     var drv: MockCuda.Driver = .{};
     const ctx: MockCuda.Context = .{ .d = &drv };
     var be: B = .{ .driver = &drv, .stream = .{ .d = &drv }, .context = &ctx };
-    var k: K = .{ .a = a, .b = &be, .draft = {}, .topk_module = {}, .rows_module = {}, .conv_fn = 1, .rope_fn = 2, .heads_fn = 3, .topk_fn = 7, .rows_fn = 8, .norms = {}, .attention = .{}, .small = try be.allocate(4096) };
+    var k: K = .{ .a = a, .b = &be, .draft = .{}, .topk_module = .{}, .rows_module = .{}, .conv_fn = 1, .rope_fn = 2, .heads_fn = 3, .topk_fn = 7, .rows_fn = 8, .norms = .{}, .attention = .{}, .small = try be.allocate(4096) };
     defer be.release(k.small);
     var scratch = try Scratch.open(&be, 1 << 20, std.math.maxInt(u64));
     defer scratch.close() catch {};
@@ -515,4 +609,91 @@ test "Qwen4 DFlash2 CUDA cuBLASLt: admission charge, invalid-env cleanup, refusa
     try t.expectEqual(@as(usize, 2), FakeLt.init_calls);
     try t.expectEqual(@as(usize, 1), FakeLt.run_calls);
     try t.expectEqual(@as(usize, 0), MockCuda.launches);
+}
+
+test "Qwen4 DFlash2 CUDA FP8 qmmf: admission, quantization lifetime, projection arguments, and cleanup" {
+    const sys_env = @import("sys").env;
+    const dk = @import("cuda_dflash2_kernels.zig");
+    try t.expectEqual(dk.device_bytes + dk.fp8PackedBytes(dk.fp8_head_rows, dk.fp8_head_hidden) + dk.fp8QuantTmpBytes(dk.fp8_head_rows, dk.fp8_head_hidden) + dk.fp8_workspace_bytes, dk.deviceBytesForOptions(false, true));
+
+    MockCuda.reset();
+    MockCuda.live = 0;
+    var drv: MockCuda.Driver = .{};
+    const ctx: MockCuda.Context = .{ .d = &drv };
+    var be: B = .{ .driver = &drv, .stream = .{ .d = &drv }, .context = &ctx };
+
+    try t.expectEqual(@as(c_int, 0), sys_env.setenv("TF_QWEN4_DFLASH_FP8", "maybe", 1));
+    try t.expectError(error.InvalidEnvironment, K.load(a, &be, .{ .draft = "", .topk = "", .rows = "" }));
+    try t.expectEqual(@as(usize, 0), MockCuda.live);
+    try t.expectEqual(@as(c_int, 0), sys_env.unsetenv("TF_QWEN4_DFLASH_FP8"));
+
+    const draft_src = try be.allocate(130 * 192 * 2);
+    defer be.release(draft_src);
+    const head_src = try be.allocate(128 * 64 * 2);
+    defer be.release(head_src);
+
+    try t.expectEqual(@as(c_int, 0), sys_env.setenv("TF_QWEN4_DFLASH_VOCAB", "32", 1));
+    defer _ = sys_env.unsetenv("TF_QWEN4_DFLASH_VOCAB");
+    try t.expectEqual(@as(usize, 32 * 256 * 2), dflash2_ops.prunedHeadBytes(64, 256, true));
+    try t.expectEqual(@as(c_int, 0), sys_env.setenv("TF_QWEN4_DFLASH_FP8", "1", 1));
+    defer _ = sys_env.unsetenv("TF_QWEN4_DFLASH_FP8");
+    try t.expectEqual(@as(usize, 0), dflash2_ops.prunedHeadBytes(64, 256, true));
+    try t.expectEqual(@as(c_int, 0), sys_env.unsetenv("TF_QWEN4_DFLASH_VOCAB"));
+    try t.expectEqual(dk.device_bytes + dk.fp8PackedBytes(dk.fp8_head_rows, dk.fp8_head_hidden) + dk.fp8QuantTmpBytes(dk.fp8_head_rows, dk.fp8_head_hidden) + dk.fp8_workspace_bytes, dk.deviceBytes());
+    {
+        var k = try K.load(a, &be, .{ .draft = "", .topk = "", .rows = "" });
+        defer k.deinit();
+        try t.expect(k.fp8_on);
+        try t.expect(k.quantActive());
+        try t.expectEqual(@as(usize, 1), MockCuda.lane_loads);
+        try t.expectEqual(@as(usize, 1), MockCuda.packer_loads);
+
+        try t.expect(try k.quantizeMatrix(0xabc, draft_src, 130, 192));
+        try t.expectEqual(@as(usize, 130), MockCuda.last_fp8_pack.n);
+        try t.expectEqual(@as(usize, 192), MockCuda.last_fp8_pack.k);
+        const first_pack_out = MockCuda.last_fp8_pack.out;
+        try t.expect(try k.quantizeHead(head_src, 128, 64, 8, 16));
+        try t.expectEqual(@as(usize, 128), MockCuda.last_fp8_pack.n);
+        try t.expectEqual(@as(usize, 64), MockCuda.last_fp8_pack.k);
+        try k.finishQuant();
+        try t.expectEqual(@as(usize, 2), MockCuda.fp8_pack_calls);
+        try t.expectEqual(@as(usize, 6), MockCuda.launches);
+        try t.expectEqual(@as(usize, 4), k.q_allocs.items.len);
+        try t.expectEqual(@as(usize, 2), k.q_mats.count());
+        try t.expect(k.q_tmp_codes == null and k.q_tmp_scales == null);
+        try t.expect(k.q_part != null);
+
+        const mat = k.q_mats.get(0xabc).?;
+        try t.expectEqual(@as(u32, 130), mat.weight.n);
+        try t.expectEqual(@as(u32, 192), mat.weight.k);
+        try t.expectEqual(@as(u32, 256), mat.weight.npad);
+        try t.expectEqual(first_pack_out, mat.codes.ptr);
+
+        var scratch = try Scratch.open(&be, 1 << 20, std.math.maxInt(u64));
+        defer scratch.close() catch {};
+        const x_buf = try be.allocate(4 * 192 * 2);
+        defer be.release(x_buf);
+        const x: T = .{ .buffer = x_buf, .offset = 0, .rows = 4, .width = 192, .kind = .bf16 };
+        const y = (try k.projectQuant(0xabc, x, &scratch)).?;
+        try t.expectEqual(@as(usize, 4), y.rows);
+        try t.expectEqual(@as(usize, 130), y.width);
+        try t.expectEqual(@as(usize, 1), MockCuda.matmul_calls);
+        try t.expectEqual(x_buf.ptr, MockCuda.last_matmul.x);
+        try t.expectEqual(@as(usize, 192), MockCuda.last_matmul.ldx);
+        try t.expectEqual(@as(usize, 4), MockCuda.last_matmul.m);
+        try t.expectEqual(@as(u32, 130), MockCuda.last_matmul.n);
+        try t.expectEqual(@as(u32, 192), MockCuda.last_matmul.k);
+        try t.expect(MockCuda.last_matmul.part != 0);
+
+        const hx_buf = try be.allocate(2 * 64 * 2);
+        defer be.release(hx_buf);
+        const hx: T = .{ .buffer = hx_buf, .offset = 0, .rows = 2, .width = 64, .kind = .bf16 };
+        const hy = (try k.projectHead(hx, &scratch)).?;
+        try t.expectEqual(@as(usize, 128), hy.width);
+        try t.expectEqual(@as(usize, 2), MockCuda.matmul_calls);
+        try t.expectEqual(@as(u32, 128), MockCuda.last_matmul.n);
+        try t.expectEqual(@as(u32, 64), MockCuda.last_matmul.k);
+    }
+    try t.expectEqual(@as(usize, 1), MockCuda.lane_unloads);
+    try t.expectEqual(@as(usize, 1), MockCuda.packer_unloads);
 }

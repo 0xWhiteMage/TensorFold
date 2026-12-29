@@ -36,6 +36,14 @@ const runners =
     \\  const Q4d2Heads a{n, heads, dim, cap, begin};
     \\  grid(n, heads, 128, [&] { tf_q4d2_heads(src, a, dst); });
     \\}
+    \\extern "C" void tf_q4d2_cpu_fp8_quantize(const uint16_t* w, uint8_t* codes, float* scales, uint32_t n, uint32_t k) {
+    \\  const unsigned tiles = n * (k / 64);
+    \\  grid((tiles + 255) / 256, 1, 256, [&] { tf_q4d2_fp8_scales(w, (int)n, (int)k, scales); });
+    \\  grid((unsigned)((n * (unsigned long long)k + 255) / 256), 1, 256, [&] { tf_q4d2_fp8_encode(w, scales, codes, (int)n, (int)k); });
+    \\}
+    \\extern "C" void tf_q4d2_cpu_fp8_pack_scales(const float* scales, float* out, uint32_t n, uint32_t k, long long total) {
+    \\  grid((unsigned)((total + 255) / 256), 1, 256, [&] { tf_q4d2_fp8_pack_scales(scales, out, (int)n, (int)k, total); });
+    \\}
     \\
 ;
 pub fn generate(a: std.mem.Allocator) ![]const u8 {
