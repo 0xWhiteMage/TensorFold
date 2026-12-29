@@ -74,9 +74,9 @@ pub fn lattices(
     const Self = @TypeOf(o.*);
     const T = Self.T;
     const K = @TypeOf(o.k.*);
-    const fused = (comptime has_quant) and h.logits.handle == fused_head_handle;
     const has_pruned = comptime @hasField(@TypeOf(o.*), "pruned_plan");
     const pruned_plan = if (has_pruned) o.pruned_plan else null;
+    const fused = (comptime has_quant) and h.logits.handle == fused_head_handle;
     if (fused or (h.token_ids != null and pruned_plan == null) or block < 2 or out.len == 0 or out.len > o.batch_caches.len) {
         return error.DraftOperatorShape;
     }
@@ -116,7 +116,7 @@ pub fn lattices(
         for (0..out.len) |idx| try o.k.topk(sub_logits[idx], c.topk, ids_slices[idx], vals_slices[idx]);
     }
     if (pruned_plan) |plan| {
-        for (out) |*slot| { for (slot.candidates) |*cid| { cid.* = try plan.token(cid.*); } }
+        for (out) |*slot| try @import("dflash2_pruned_head.zig").remap(plan, slot.candidates);
     }
     if (out.len == 1) {
         const raw = try o.a.alloc(u16, depth * c.rank);

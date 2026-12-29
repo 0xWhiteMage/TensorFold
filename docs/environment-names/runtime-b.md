@@ -66,8 +66,10 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_QWEN4_CUDA_EXL3` | release, tool, test | other |
 | `TF_QWEN4_CUDA_EXL3_ITEMS` | release, tool, test | other |
 | `TF_QWEN4_CUDA_EXL3_OVERLAP` | release, tool, test | other |
+| `TF_QWEN4_DFLASH_CUBLAS` | release, tool, test | other |
 | `TF_QWEN4_DFLASH_PRICES_MS` | release, tool, test | other |
 | `TF_QWEN4_DFLASH_SHARED_2` | release, tool, test | other |
+| `TF_QWEN4_DFLASH_VOCAB` | release, tool, test | other |
 | `TF_QWEN4_EXPERT_BLOCKS` | release, tool, test | other |
 | `TF_QWEN4_EXPERT_BLOCKS_CHECK` | release, tool, test | logs |
 | `TF_QWEN4_FAST_PROJ` | release, tool, test | other |
@@ -87,8 +89,8 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_QWEN4_MTP_GPU_CHAIN` | release, tool, test | other |
 | `TF_QWEN4_PREFILL_INVARIANT` | release, tool, test | other |
 | `TF_QWEN4_PROFILE` | release, tool, test | logs |
-| `TF_QWEN4_NAX_HC_PAIR` | release, tool, test | other |
 | `TF_QWEN4_NAX_KERNELS` | release, tool, test | other |
+| `TF_QWEN4_NAX_HC_PAIR` | release, tool, test | other |
 | `TF_QWEN4_NAX_OPROJ_HC` | release, tool, test | other |
 | `TF_QWEN4_Q8_BACKBONE` | release, tool, test | other |
 | `TF_QWEN4_QSA_SPLITK_ADAPT` | release, tool, test | other |
