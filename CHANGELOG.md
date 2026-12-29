@@ -4,6 +4,74 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- core: add openModelLazyPrefixes, expectSpan, and offset-sorted parallel pread (#12444). Thanks to @jayleaton.
+
+- kimi metal: catch compact log stores in the KDA replay order test (#12475). Thanks to @jishnuvenugopal.
+
+- Desktop app: type `engineShaped` as `ParsedBenchmarkReceipt` in `receipt.test.ts` so `npm run typecheck` passes (#12504).
+
+## 1.5.1
+
+- **Native CUDA draft tests:** initialized `wide_rounds`, DFlash2 block size, and `prices` in `draft_sources_cuda_test.zig` before `facts()` and lane pricing inspect them (#12496).
+
+- build: fix three Metal contract host compiles broken by #7853 (#12479). Thanks to @ajensenwaud.
+
+- **Server:** bind the HTTP listener early during startup so `/health` reports structured load progress while checkpoints load (#10058).
+
+- core: wait for the KV spill disk-worker lock in spill tests (#12463).
+
+- inkling2(cuda): reuse non-overlapping forward scratch buffers in a single arena (#12419).
+
+- **Qwen4 CUDA:** Add 0-ULP wide GDN recurrence, 4-CTA HC writeback-norm, fused conv save, and 128-wide prompt kernels (#11595).
+
+- ERNIE 5.5 CUDA: run HCA attention and its sink merge in one launch for lists up to 512 keys, stopping at each row's last tile with byte-identical output (#12318). Thanks to @Bizuayeu.
+
+- Hunyuan-4 Flash (Metal): a saved chat whose anchor lies past the pack's own prompt chunk (512 rows on MLX packs) is refused, a failed lookup read-ahead no longer ends the reply (the next pass reads its own rows), a model with more than eight lookup layers is refused at load, and `--context` names the checkpoint's `max_position_embeddings` when it is the lower limit (#12205). Thanks to @ajensenwaud.
+
+- DeepSeek-V4.1 Metal EXL3: keep `walkWave` enabled for 1 to 15 rows when TensorOps prefill is loaded, sharing `exl3_tensorops.min_rows` across dispatch checks (#12049). Thanks to @amir-ag.
+
+- vulkan: load indexed safetensors tensors from their weight_map shard (#12310).
+
+- **Muse Glimmer (CUDA)**: enabled 15-node DFlash-2 draft trees for lone NVFP4 streams (#12431).
+
+- metal: extract shared `lane_backend` `FlightRing`, `Room`, and `setResident` helpers across Metal families (#12291).
+
+- hip: support building the native server with the Windows HIP SDK (#12357). Thanks to @kirakkk.
+
+- Vulkan: Q4 projections whose grid exceeds the device's workgroup X limit now run in whole-row batches instead of failing with BadGroupCount; the reduction per output is unchanged (#12287). Thanks to @joshuaswarren.
+
+- ERNIE 5.5 CUDA: on a rank's own prompt rows, both halves of VHA's heads are mixed in one launch instead of three, with byte-identical output; about 2% faster on 2,000-token cold prompts at TP=2 (#12282). Thanks to @Bizuayeu.
+
+- muse_glimmer(metal): add Metal 4 NAX kernels and shared GEMM dispatch (#12269). Thanks to @mrv777.
+
+- DeepSeek-V4.1: raise a slot's row window (`rowtab.seg_max`) from 16 to 32 so `TF_DSV41_HYBRID_SPARK` 32-row copy tails are accepted while keeping batch-invariant shared forwards capped at 16 rows (#12242). Thanks to @micachi.
+
+- Ling-3.3 on Metal with a TFQ pack: decode windows of one to eight rows and prompt experts run faster with byte-identical results for finite attention scores (#12217). Thanks to @spavlenko.
+
+- ling(cuda): add Ling-3.3-flash CSA sparse attention, FP8 block-128, 1M context, and TP=2 (#11920).
+
+- cuda(sm_110): add opt-in bit-exact speculative dead-row MoE pick mask (thor_vl1_mask) (#12415). Thanks to @mcclanahanaman.
+
+- Qwen4-35B-A3B: Faster prompt reads on M5 Max (Metal) (#7853). Thanks to @ajensenwaud.
+
+- hip: bit-exact 12-bit exponent-LUT BF16 Split-K FlashDecode (with compact raw fallback) (#12286). Thanks to @discochuck.
+
+- glm: align GLM-5.4 Metal image preprocessing with aspect-preserving right/bottom black padding (#12371, fixes #12363). Thanks to @Bizuayeu.
+
+- **Inkling2 Metal/EXL3 DSpark & state deduplication**: share identical DSpark kernel helpers and state geometry declarations between `inkling2/metal` and `inkling2/metal_exl3` (#12407).
+
+- metal: add FITQ 2.0 kernels, 0-ULP oracle, kernel-contract probes, and recipe (#12365).
+
+- **Qwen4 CUDA lone-stream DFlash2 pricing with `--parallel > 1`**: apply configured `TF_QWEN4_DFLASH_PRICES_MS` lone-round prices when multiple slots are allocated while keeping shared rounds unpriced (#12413).
+
+- Harden chat-template recursion and UTF-8 validation, Qwen4 scale tensor size checks, tokenizer regex frame and file caps, Qwen27 slot 0 scope isolation, and server mailbox OOM handling (#12388).
+
+- perf(fitq2): hash shards in parallel during container open while preserving lowest-index error reporting (#12324).
+
+- flashnext: bit-exact Volta performance (qmmf, 1-warp experts, IPC P2P, TP=4 dense split) (#7888). Thanks to @jkyamog.
+
+- fix(qwen4): admit and load split per-expert BF16 MTP layer-0 weights (#12364). Thanks to @cantkow.
+
 - inkling2: stage CUDA text weights through two pinned windows (#12358). Thanks to @lotar.
 
 - fix(qwen4): support TF_QWEN4_PLE_POPULATE=1 for exact-BF16 packed PLE tables (#12362). Thanks to @cantkow.
@@ -63,9 +131,11 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - GLM CUDA: test that MXFP8 rows widened to bf16 multiply by their block scale at scales 2.0 and 0.5 (#12213). Thanks to @Bizuayeu.
 
+- GLM on CUDA: a weight that does not fit the `weight_scale_inv` beside it is now refused as MXFP8 by that tensor's name, not as if config.json had declared it (#12283).
+
 - Metal flash EXL3 prefill: process 1,024-token prompt chunks and stage the next chunk's lookup rows while the GPU runs, preserving exact windows and cache identity (#12192). Thanks to @ajensenwaud.
 
-- Ling Metal: run TFQ6 packs (6-bit dense matrices, 2.5-bit routed experts with FP32 block sums), mapped without a copy; BF16 and FP8 checkpoints take their existing paths, and `--speed-up` with a pack is refused (#12153). Thanks to @spavlenko.
+- Ling Metal: run TFQ packs (6-bit dense matrices, 2.5-bit routed experts with FP32 block sums), mapped without a copy; BF16 and FP8 checkpoints take their existing paths, and `--speed-up` with a pack is refused (#12153). Thanks to @spavlenko.
 
 - fix(ling/metal): unwind partially constructed Metal pipelines in `Bf16NaxPipes.load` and `initKernels` on init error and add host leak tests (`test-ling-metal-init-host`) (#12266). Thanks to @cantkow.
 
@@ -103,7 +173,7 @@ dsv41(pack): ignore zeroed compressor.ape and alias markov_head.markov_w1/w2
 
 - Ling-3.3 Metal: add the official lossless BF16 DSpark drafter (`--drafter`, `LingV3ForCausalLMDSparkMLA`), verified through the lane core, with `--mtp-confidence` and `--mtp-drafts` refused where they would be ignored (#11922). Thanks to @cantkow.
 
-cuda(tfq6): dispatch short A8 narrow-expert windows (2..8 rows, inter <= 1024) one slot per block
+- cuda(tfq): dispatch short A8 narrow-expert windows (2..8 rows, inter <= 1024) one slot per block
 
 - `#11831` **HIP weight loading:** Stage host-to-device weight uploads across all six HIP loaders through a reusable 64 MiB pinned `HostBuffer` with automatic unstaged fallback (thanks `@ruuts`).
 

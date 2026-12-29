@@ -460,7 +460,8 @@ pub const drama3 = struct {
 };
 
 pub const core_weight_only_body = @embedFile("core/weight_only.h");
-pub const core_weight_only = (@embedFile("core/weight_only.metal") ++ @embedFile("core/weight_only_fast_math.metal") ++ @embedFile("core/weight_only_fast.metal") ++ @embedFile("core/weight_only_argmax.metal"));
+pub const core_weight_only = (@embedFile("core/weight_only.metal") ++ @embedFile("core/weight_only_fast_math.metal") ++ @embedFile("core/weight_only_fast.metal") ++ @embedFile("core/weight_only_argmax.metal") ++ @embedFile("core/weight_only_mlx4.metal"));
+pub const core_weight_only_split = @embedFile("core/weight_only_split.metal");
 pub const core_weight_only_wide_body = @embedFile("core/weight_only_wide.h");
 pub const core_weight_only_wide = @embedFile("core/weight_only_wide.metal");
 pub const core_hc_activation_body = @embedFile("core/hc_activation.h");
@@ -530,6 +531,8 @@ pub const core_wsp_readout = @embedFile("core/wsp_readout.metal");
 pub const core_fitq_dequant = @embedFile("core/fitq_dequant.metal");
 pub const core_fitq_rot_gemv = core_fitq_dequant ++ @embedFile("core/fitq_rot_gemv.metal");
 pub const core_fitq2_kernels = @embedFile("core/fitq2_kernels.metal");
+pub const core_fitq2_decode = @embedFile("core/fitq2_decode.h");
+pub const core_fitq2_gemv = core_fitq2_decode ++ @embedFile("core/fitq2_gemv.metal");
 pub const core_utq_tile = @embedFile("utq/utq_tile.h");
 pub const core_utq_proj = core_utq_tile ++ @embedFile("utq/utq_proj.metal");
 pub const core_utq_moe = core_utq_tile ++ @embedFile("utq/utq_moe.metal");
@@ -544,6 +547,7 @@ const mg_common_hdr = blk: {
 pub const muse_glimmer_exl3_fuse = inlined(@embedFile("muse_glimmer/mg_exl3_fuse.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_ops = inlined(@embedFile("muse_glimmer/mg_ops.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_dflash2 = inlined(@embedFile("muse_glimmer/mg_dflash2.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_dflash2_q8 = inlined(@embedFile("muse_glimmer/mg_dflash2_q8.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_tree = inlined(@embedFile("muse_glimmer/mg_tree.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_tree_sample = inlined(@embedFile("muse_glimmer/mg_tree_sample.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_attn = inlined(@embedFile("muse_glimmer/mg_attn.metal"), "mg_common.h", mg_common_hdr);

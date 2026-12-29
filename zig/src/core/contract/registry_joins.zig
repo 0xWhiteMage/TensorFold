@@ -30,6 +30,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("nvfp4_fact_records.zig").cuda ++
     @import("nvfp4_thor_records.zig").records ++
     @import("thor_union_records.zig").records ++
+    @import("thor_vl1_mask_records.zig").records ++
     @import("nvfp4_experts32_records.zig").cuda ++
     @import("experts_bf16_records.zig").cuda ++
     @import("experts_mxfp4_records.zig").cuda ++
@@ -132,6 +133,7 @@ pub const cuda_pending = @import("gemma_moe.zig").records ++ @import("nvfp4_pref
     @import("qwen4_m1_opt_records.zig").cuda ++
     @import("utq_cuda_records.zig").cuda ++
     @import("utq_cuda_records.zig").qwen4_hcn_gs64 ++
+    @import("qwen4_m1_opt_records.zig").pending ++
     @import("ricursive_cuda_records.zig").cuda ++
     @import("ricursive_prep_records.zig").cuda ++
     @import("ricursive_attn_records.zig").cuda ++
@@ -151,6 +153,7 @@ pub const cuda_pending = @import("gemma_moe.zig").records ++ @import("nvfp4_pref
     @import("muse_glimmer_cuda_records.zig").pending;
 pub const metal_before = @import("fitq_metal_records.zig").metal ++
     @import("fitq2_metal_records.zig").metal ++
+    @import("fitq_metal_records.zig").v2_metal ++
     @import("sioq_metal_records.zig").metal ++
     @import("w4a8_metal_records.zig").records ++ @import("fsr_records.zig").metal ++
     @import("tfq3_records.zig").metal ++

@@ -238,13 +238,6 @@ pub fn Weights(comptime C: type) type {
             self.kernels.unload();
         }
 
-        pub fn gdnWyScratch(self: *const Self) ?@import("cuda_gdn.zig").WyScratch {
-            const eo = self.expert_out orelse return null;
-            const wk = self.work orelse return null;
-            const hgu_len = @as(usize, wk.cap) * wk.slots * 2 * wk.width * 2;
-            return .{ .main = eo.ptr, .main_len = eo.len, .aux = wk.at(.hgu), .aux_len = hgu_len };
-        }
-
         fn checkView(t: anytype, rows: usize, width: usize) !u64 {
             if (t.kind != .bf16 or t.rows != rows or t.width != width) return error.Qwen4ProjectionShape;
             const nbytes = try t.bytes();
