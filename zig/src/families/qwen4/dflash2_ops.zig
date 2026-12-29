@@ -26,7 +26,7 @@ pub fn prunedPlanFromEnv(vocab: u32) !?pruned_head.Plan {
     const vcap = try @import("sys").environment.read(u32, "TF_QWEN4_DFLASH_VOCAB", 0);
     return pruned_head.selectPlan(vocab, vcap);
 }
-/// The optional pruned-head copy admitted when the target head can supply BF16 rows and the CUDA FP8 full head is off.
+/// Persistent pruned BF16 copy charged only when the conservative CUDA FP8 head reservation is off.
 pub fn prunedHeadBytes(vocab: u32, hidden: u32, head_bf16: bool) usize {
     if (!head_bf16 or (@import("sys").environment.read(bool, "TF_QWEN4_DFLASH_FP8", false) catch false)) return 0;
     const plan = (prunedPlanFromEnv(vocab) catch null) orelse return 0;
@@ -113,9 +113,8 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             o.* = .{ .a = a, .e = e, .k = k, .c = c, .scratch = undefined, .taps = undefined, .caches = &.{}, .cap = cap };
             errdefer o.freeWeights();
             const use_quant = (comptime has_quant) and k.quantActive();
-            const fp8_full_head = use_quant and (comptime @hasDecl(K, "projectHead"));
-            const requested_plan = try prunedPlanFromEnv(c.vocab);
-            const head_plan = if (fp8_full_head) null else requested_plan;
+            const fp8_project_head = use_quant and (comptime @hasDecl(K, "projectHead"));
+            const head_plan = try prunedPlanFromEnv(c.vocab);
             if (head_plan != null and !denseBf16Head(e.model.head, c)) return error.DFlash2TargetHead;
             const dummy = try o.own(try e.backend.allocate(64));
             var staging: std.ArrayList(B.Buffer) = .empty;
@@ -140,25 +139,38 @@ pub fn Ops(comptime E: type, comptime K: type) type {
                 for ([_]dw.Tensor{ l.input_norm, l.post_norm, l.attention.q_norm, l.attention.k_norm }) |t| try o.vector(t);
                 for ([_]dw.Tensor{ l.attention_conv.base, l.mlp_conv.base }) |t| try o.put(t, .{ .base = try o.upload(t.bytes, .bf16, t.bytes.len / 2) });
             }
-            if (comptime has_quant) if (use_quant) {
-                if (head_plan == null and denseBf16Head(e.model.head, c)) {
-                    o.head_quant = try k.quantizeHead(e.model.head.weight, c.vocab, c.hidden, c.depth(), c.topk);
-                }
-                try k.finishQuant();
-                quant_open = false;
-            };
-            const tap = try o.own(try e.backend.allocate(absorb_rows * @as(usize, c.tapWidth()) * 2));
-            o.taps = .{ .buffer = tap, .offset = 0, .rows = absorb_rows, .width = c.tapWidth(), .kind = .bf16 };
-            o.caches = try a.alloc(Cache, streams);
-            errdefer a.free(o.caches);
-            for (o.caches) |*x| x.* = .{ .keys = &.{}, .values = &.{} };
+            var head_src = e.model.head.weight;
+            var head_rows: u32 = c.vocab;
             if (head_plan) |plan| {
                 const buf = try pruned_head.buildWeight(e.backend, e.model.head.weight, plan, c.hidden, &o.owned, o.a);
                 const pp: wo.Params = .{ .rows = 1, .n = @intCast(plan.width), .k = @intCast(c.hidden), .format = .bf16, .group = 64, .scale_kind = .bf16 };
                 o.pruned_head = .{ .weight = buf, .scales = dummy, .biases = dummy, .params = pp };
                 o.pruned_plan = plan;
-                std.log.info("Qwen4 DFlash2 pruned draft head: {d}/{d} rows BF16", .{ plan.width, c.vocab });
+                head_src = buf;
+                head_rows = @intCast(plan.width);
             }
+            if (comptime has_quant) if (use_quant) {
+                if (denseBf16Head(e.model.head, c) and (head_plan == null or fp8_project_head)) {
+                    o.head_quant = try k.quantizeHead(head_src, head_rows, c.hidden, c.depth(), c.topk);
+                }
+                try k.finishQuant();
+                quant_open = false;
+                if (fp8_project_head and o.head_quant and head_plan != null) {
+                    const last = o.owned.items[o.owned.items.len - 1];
+                    if (last.ptr != head_src.ptr or last.len != head_src.len) return error.DraftOperatorShape;
+                    _ = o.owned.pop();
+                    e.backend.release(last);
+                    o.pruned_head = null;
+                }
+            };
+            if (head_plan) |plan| {
+                std.log.info("Qwen4 DFlash2 pruned draft head: {d}/{d} rows {s}", .{ plan.width, c.vocab, if (o.head_quant and fp8_project_head) "FP8" else "BF16" });
+            }
+            const tap = try o.own(try e.backend.allocate(absorb_rows * @as(usize, c.tapWidth()) * 2));
+            o.taps = .{ .buffer = tap, .offset = 0, .rows = absorb_rows, .width = c.tapWidth(), .kind = .bf16 };
+            o.caches = try a.alloc(Cache, streams);
+            errdefer a.free(o.caches);
+            for (o.caches) |*x| x.* = .{ .keys = &.{}, .values = &.{} };
             o.scratch = try Scratch.open(e.backend, scratchBytes(c), std.math.maxInt(u64));
             return o;
         }
@@ -450,11 +462,19 @@ pub fn Ops(comptime E: type, comptime K: type) type {
             const o = of(p);
             if (o.e.model.head.params.n != o.c.vocab) return error.DraftCandidateId;
             const in = try o.get(x);
-            if (o.pruned_head) |ph| {
+            if (o.pruned_plan != null) {
+                if (comptime has_quant and @hasDecl(K, "projectHead")) {
+                    if (o.head_quant) {
+                        const y = (try o.k.projectHead(in, &o.scratch)) orelse return error.DraftOperatorShape;
+                        const lv = try o.view(y);
+                        return .{ .logits = lv, .token_ids = .{ .handle = pruned_head_ids_handle, .rows = 1, .width = lv.width, .stride = lv.width, .dtype = .u32 } };
+                    }
+                }
+                const ph = o.pruned_head orelse return error.DraftOperatorShape;
                 const lv = try o.view(try o.projectMatrix(ph, in));
                 return .{ .logits = lv, .token_ids = .{ .handle = pruned_head_ids_handle, .rows = 1, .width = lv.width, .stride = lv.width, .dtype = .u32 } };
             }
-            if (comptime has_quant) if (o.head_quant and try o.k.headTopk(in, o.c.topk)) {
+            if (comptime has_quant) if (o.head_quant and o.pruned_plan == null and try o.k.headTopk(in, o.c.topk)) {
                 return .{ .logits = .{ .handle = fused_head_handle, .rows = @intCast(in.rows), .width = o.c.vocab, .stride = o.c.vocab, .dtype = .bf16 } };
             };
             if (comptime has_quant and @hasDecl(K, "projectHead")) if (try o.k.projectHead(in, &o.scratch)) |y| {

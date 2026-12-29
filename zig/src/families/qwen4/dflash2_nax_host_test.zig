@@ -28,6 +28,7 @@ const MockQuantKernels = struct {
     quant_aborts: usize = 0,
     quant_clears: usize = 0,
     project_quant_calls: usize = 0,
+    project_head_calls: usize = 0,
     head_topk_calls: usize = 0,
     read_head_topk_calls: usize = 0,
     fallback_topk_calls: usize = 0,
@@ -112,6 +113,21 @@ const MockQuantKernels = struct {
         };
         return y;
     }
+    pub fn projectHead(k: *Self, x: T, scratch: *Scratch) !?T {
+        const h = k.head_mat orelse return null;
+        if (x.rows == 0 or x.rows > 7 or x.width != h.k) return null;
+        k.project_head_calls += 1;
+        const y = try scratch.take(x.rows, h.n, .bf16);
+        const xv = std.mem.bytesAsSlice(u16, x.buffer[x.offset..][0 .. x.rows * x.width * 2]);
+        const wv = std.mem.bytesAsSlice(u16, h.bytes);
+        const yv = std.mem.bytesAsSlice(u16, y.buffer[y.offset..][0 .. y.rows * y.width * 2]);
+        for (0..x.rows) |r| for (0..h.n) |j| {
+            var acc: f32 = 0;
+            for (0..h.k) |c| acc += bfToF32(xv[r * h.k + c]) * bfToF32(wv[j * h.k + c]);
+            yv[r * h.n + j] = hk.bf(acc);
+        };
+        return y;
+    }
     pub fn headTopk(k: *Self, x: T, kk: u32) !bool {
         const h = k.head_mat orelse return false;
         if (x.rows == 0 or x.rows > 7 or kk == 0 or kk > 16 or x.width != h.k) return false;
@@ -176,7 +192,7 @@ fn openFx64(streams: usize) !lt.Fx {
     return .{ .arena = arena, .tmp = tmp, .b = b, .e = e };
 }
 
-test "Qwen4 DFlash2 pruned head: a positive cap wins over the quantized-head hook before allocation" {
+test "Qwen4 DFlash2 pruned head: a projectable quantized head uses only the selected rows" {
     const env_name = "TF_QWEN4_DFLASH_VOCAB";
     const sys = @import("sys");
     const saved = if (sys.getenv(env_name)) |v| try a.dupeSentinel(u8, v, 0) else null;
@@ -202,9 +218,9 @@ test "Qwen4 DFlash2 pruned head: a positive cap wins over the quantized-head hoo
     defer qo.deinit();
     _ = sys.env.unsetenv(env_name);
 
-    try t.expect(!qo.head_quant);
-    try t.expect(qk.head_mat == null);
-    try t.expect(qo.pruned_head != null);
+    try t.expect(qo.head_quant);
+    try t.expectEqual(@as(u32, 32), qk.head_mat.?.n);
+    try t.expect(qo.pruned_head == null);
     try t.expectEqual(@as(u32, 32), qo.pruned_plan.?.width);
     try t.expect(qk.matrices.count() > 0);
 
@@ -219,6 +235,7 @@ test "Qwen4 DFlash2 pruned head: a positive cap wins over the quantized-head hoo
     const h = try ops.vtable.head(ops.ptr, frame, xv);
     try t.expect(h.token_ids != null);
     try t.expectEqual(@as(u32, 32), h.logits.width);
+    try t.expectEqual(@as(usize, 1), qk.project_head_calls);
     try t.expectEqual(@as(usize, 0), qk.head_topk_calls);
 }
 
