@@ -27,6 +27,7 @@ const cuda_build = builtin.os.tag == .linux;
 /// Python serve flags plus this binary's native-only flags; supported flags are marked native.
 pub const flags = [_]Flag{
     .{ .name = "--early-health", .kind = .store_true, .native = true },
+    .{ .name = "--oom-score-adj", .native = true },
     .{ .name = "--host", .native = true },
     .{ .name = "--allowed-host", .kind = .append, .native = true },
     .{ .name = "--allowed-origin", .kind = .append, .native = true },
@@ -227,6 +228,21 @@ pub fn fail(u: *Usage, a: Allocator, comptime fmt: []const u8, args: anytype) er
 
 /// ``serve`` arguments as the switch passes them: the model and full flag names.
 pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, OutOfMemory }!Args {
+    const settings = @import("sys").environment;
+    const startup_oom = @import("cli_env.zig").fromProcess(@import("log.zig").io()) catch {
+        const raw = settings.rawText("TF_OOM_SCORE_ADJ").?;
+        return fail(u, a, "{s}", .{try settings.describe(a, "TF_OOM_SCORE_ADJ", raw)});
+    };
+    return parseWithOom(a, argv, u, startup_oom);
+}
+
+/// Parse and apply startup policy against an explicit environment value and file target.
+pub fn parseWithOom(
+    a: Allocator,
+    argv: []const []const u8,
+    u: *Usage,
+    startup_oom: @import("cli_env.zig").Startup,
+) error{ Usage, OutOfMemory }!Args {
     var out: Args = .{};
     var repeated: Repeated = .{};
     var disk_named = false;
@@ -301,6 +317,8 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
     if ((out.workspace == null) != (out.workspace_state == null)) return fail(u, a, "--workspace and --workspace-state must be given together", .{});
     try spillWith(u, a, out);
     if (try glp_startup.read(a, &out.glp)) |why| return fail(u, a, "{s}", .{why});
+    _ = @import("cli_env.zig").apply(startup_oom, out.oom_score_adj) catch |err|
+        return fail(u, a, "OOM score adjustment: {s}", .{@errorName(err)});
     return out;
 }
 
@@ -364,6 +382,11 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
             return std.mem.eql(u8, x, y);
         }
     }.f;
+    if (is(name, "--oom-score-adj")) {
+        out.oom_score_adj = @import("sys").oom_score.parse(v) catch
+            return fail(u, a, "argument --oom-score-adj: expected a decimal integer from -1000 to 1000: '{s}'", .{v});
+        return;
+    }
     if (is(name, "--decode-gap")) {
         const ms = try int(u, a, name, v);
         if (ms < 0 or ms > 60_000) return fail(u, a, "argument --decode-gap: expected 0 (off) to 60000 milliseconds: '{s}'", .{v});
