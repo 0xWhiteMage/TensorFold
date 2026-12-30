@@ -587,3 +587,9 @@ test "hy4 lifecycle: snapshot restore, release detachment, reply guards and disk
 test {
     _ = @import("hy4_context.zig");
 }
+
+test {
+    if (comptime @hasDecl(mtl, "Record")) {
+        _ = @import("hy4_metal_lifecycle_test.zig");
+    }
+}
