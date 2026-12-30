@@ -376,7 +376,16 @@ pub fn Weights(comptime C: type) type {
             try side.fork(stream);
             const routed = try self.routeSlots(side.stream, g, layer, x, logits, picks, weights);
             try side.signal();
-            try g.project(sr, x, gate_score);
+            // The shared-expert gate sr is exact BF16 with n=1: neither FITQ-packed nor qmmf-eligible, so one
+            // cuda_gpu.project call accepts at most projection_rows rows. Wide prefill
+            // passes reach here unsliced; chunk the gate projection like forward() does.
+            const slice_rows = if (comptime @hasDecl(@TypeOf(g.*), "projection_rows")) @TypeOf(g.*).projection_rows else 128;
+            var sr_done: usize = 0;
+            while (sr_done < rows) {
+                const take = @min(rows - sr_done, slice_rows);
+                try g.project(sr, try x.subRows(sr_done, take), try gate_score.subRows(sr_done, take));
+                sr_done += take;
+            }
             const paired = try g.projectPair(d.gate, d.up, x, gate, up);
             if (!paired) {
                 try g.project(d.gate, x, gate);
