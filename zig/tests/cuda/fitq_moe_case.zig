@@ -42,7 +42,12 @@ pub fn shapeOf(g: Geo, j: usize) Shape {
     return .{ .code = code, .n = g.dims, .k = g.width, .rot_in = g.dn_in, .rot_out = g.dn_out };
 }
 
+/// Per-code canonical quantization unit: FITQ 1.0 spec values for t-codes, the
+/// FITQ 2.0 spec table (`core.fitq.codes2`) for the fq variants — the same units
+/// the checkpoint encoder writes and `checkpoint_fitq` decodes with, guaranteed
+/// positive and exactly f32-representable as fitq_plan.zig's validation requires.
 fn unitOf(code: fq.Code) f64 {
+    const codes2 = @import("core").fitq.codes2;
     return switch (code) {
         .t2 => 0.01878814958035946,
         .t2p5 => 0.020539404824376106,
@@ -52,6 +57,11 @@ fn unitOf(code: fq.Code) f64 {
         .t5 => 0.033017490059137344,
         .t6 => 0.036778420209884644,
         .plain8 => 1.0 / 127.0,
+        .fq2 => codes2.Code.fq2.spec().unit64(),
+        .fq2p5 => codes2.Code.fq2p5.spec().unit64(),
+        .fq3 => codes2.Code.fq3.spec().unit64(),
+        .fq6 => codes2.Code.fq6.spec().unit64(),
+        .fq5p5 => codes2.Code.fq5p5.spec().unit64(),
     };
 }
 
