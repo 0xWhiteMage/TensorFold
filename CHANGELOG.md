@@ -4,6 +4,72 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- lanes: let a sampled stream's stalled drafts start again (#12472). Thanks to @Bizuayeu.
+
+- Core: preserve waiting prefixes and reservations when saving a clean reply (#12344). Thanks to @plotarmordev.
+
+- CLI and server: opt-in Linux `oom_score_adj` setting via `--oom-score-adj` and `TF_OOM_SCORE_ADJ` (`-1000..1000`), with strict validation and safe non-Linux no-op (#11028).
+
+- Handle missing DSML string attributes in complete and streaming tool replies (#12571). Thanks to @volfco.
+
+- Join the keepalive test server on early failure (#12576). Thanks to @volfco.
+
+- Qwen4 CUDA: skip redundant verify backup copy and prefault DFlash2 codebooks (#12590). Thanks to @discochuck.
+
+- Inkling 2 Metal: isolate SIMD top-eight selection in the split router (#12342). Thanks to @plotarmordev.
+
+- Inkling 2: Define the Semi-AR kernel ABI and block policy (#12351). Thanks to @plotarmordev.
+
+- Withhold a bare DeepSeek tool-call opener at the reply length limit (#12565). Thanks to @volfco.
+
+- core: publish the host's status before every finished event (#12482). Thanks to @Bizuayeu.
+
+- Inkling 2: Recognize Semi-AR DFlash2 checkpoints before loading the target (#12350). Thanks to @plotarmordev.
+
+- Allow slow HTTP request bodies within a capped total deadline (#12562). Thanks to @volfco.
+
+- qwen27 Metal: a mixed stack's decoded rows share lane products (#12555). Thanks to @Li-Lee.
+
+- Metal (FITQ 2.0): add lossless Apex GEMV, 4-SG lookahead split-K reduction, and FQ5 256x512 parity coverage (#12499, @EugeneClaw).
+
+- Metal (FITQ 2.0): add lossless MSL 3.2 grouped MoE GEMV, epilogues, bounds guards, and Metal GPU contracts (#12500, @EugeneClaw).
+
+- Server (grammar): add native `:opensource>` tool-call grammar with case-collision fallback guard.
+
+- perf(dfloat11): 4-way gap-interleaved multi-symbol LUT and SIMD BF16 decode (#12066). Thanks to @joshuaswarren.
+
+- feat(server): expose metadata-only prompt-cache touch (`/v1/cache/touch`) (#11274). Thanks to @anagnorisis2peripeteia.
+
+- CUDA (Qwen4): bound pinned PLE upload staging with a per-engine ring buffer (`TF_QWEN4_PLE_STAGING_BYTES`, default 8 MiB) while preserving exact row uploads (fixes #12276).
+
+- perf(qwen4): support opt-in pruned BF16 draft head in DFlash2 (#12418). Thanks to @0xWhiteMage.
+
+- glm cuda: recheck malformed DFlash candidate IDs before selection (#12404). Thanks to @volfco.
+
+- Widen core lane concurrent slot ceiling to 64 across lanes, FlashNext CUDA, and DeepSeek-V4.1 Metal/draft paths (#11856)
+
+- Qwen4 CUDA: stage mapped PLE rows alongside wide prompt embedding (#8406). Thanks to @jschmied.
+
+- **Qwen4 UTQ per-expert rates (CUDA & Metal):** Serve per-expert mixed `K=2..5` UTQ rates, sync encoder tags, and allow passthrough formats (#12483).
+
+- Release CUDA checkpoint sizing scratch before loading weights (#12403). Thanks to @volfco.
+
+- Server (Ollama): normalize multi-turn assistant tool calls and tool_name results in `/api/chat` so TensorFold's own tool-call responses round-trip cleanly (fixes #12527).
+
+- Qwen4 CUDA: split final-only GDN prompt into preparation, warp recurrence, and gated norm (#8394). Thanks to @jschmied.
+
+- **Qwen3.5 CPU RoPE:** Reuse per-row FP64 RoPE phases across query/KV heads and attention layers (#12078).
+
+- Qwen4 Metal (UTQ): overlap independent routed and shared-expert dispatches between barriers, default staged attention prep on for UTQ checkpoints, and decode NF4 per-layer embeddings on threads with read-ahead (#12037). Thanks to @swbiggart.
+
+- Ling Metal: the DSpark drafter draws a sampled stream's drafts as the target does (#12474). Thanks to @spavlenko.
+
+- hip: prefer versioned Windows runtime libraries (#12501). Thanks to @kirakkk.
+
+- gguf cpu: cover strided grouped attention lanes against the serial loop (#12487). Thanks to @jishnuvenugopal.
+
+- perf(tokenizer): stack-allocate TikToken BPE, index specials, and add ASCII fast paths (#12018). Thanks to @joshuaswarren.
+
 - core: add openModelLazyPrefixes, expectSpan, and offset-sorted parallel pread (#12444). Thanks to @jayleaton.
 
 - kimi metal: catch compact log stores in the KDA replay order test (#12475). Thanks to @jishnuvenugopal.

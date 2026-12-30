@@ -9,10 +9,8 @@ const gather = @import("dflash2_tap_gather.zig");
 const batch_ops = @import("dflash2_ops_batch.zig");
 const pruned_head = @import("dflash2_pruned_head.zig");
 pub const max_streams = @import("dflash2_drafter.zig").max_streams;
-
 /// Rows one absorb pass takes; the drafter appends longer spans in pieces of this size.
 pub const absorb_rows = 128;
-
 /// Device bytes a pass needs past the weights: a 128-row absorb pass, or up to 4 batched blocks with their context.
 pub fn scratchBytes(c: dcfg.Config) usize {
     const rows: usize = absorb_rows;
