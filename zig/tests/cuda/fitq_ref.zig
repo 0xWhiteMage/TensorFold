@@ -58,56 +58,68 @@ fn syAvKs(code: Code) i64 {
 const fq10_k0 = [4]u32{ 0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423 };
 const fq10_k1 = [4]u32{ 0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37 };
 
-fn decodeFq10TileLate(code: Code, w: []const u32, q: *[256]u8, late: usize) void {
-    const l: i64 = if (code == .t3p5) 24 else 32;
-    const ksc: i64 = if (code == .t3p5) 6 else 8;
-    const wc: usize = @intCast(2 * ksc);
-    const fbits: u8 = switch (code) {
-        .t3p5, .t4 => 2,
-        .t5 => 3,
-        .t6 => 4,
+const Fq10Spec = struct { l: i64, ksc: i64, fbits: u8, nibbles: u8, sc: u32, delta: u32 };
+
+/// The V=4 split-trellis rows, including the FITQ 2.0 fq variants (fitq_codes.cuh's FQ10Code rows).
+fn fq10Spec(code: Code) Fq10Spec {
+    return switch (code) {
+        .t3p5 => .{ .l = 24, .ksc = 6, .fbits = 2, .nibbles = 2, .sc = 1, .delta = 4 },
+        .t4 => .{ .l = 32, .ksc = 8, .fbits = 2, .nibbles = 3, .sc = 1, .delta = 4 },
+        .t5 => .{ .l = 32, .ksc = 8, .fbits = 3, .nibbles = 3, .sc = 4, .delta = 7 },
+        .t6 => .{ .l = 32, .ksc = 8, .fbits = 4, .nibbles = 3, .sc = 4, .delta = 3 },
+        .fq2 => .{ .l = 32, .ksc = 8, .fbits = 0, .nibbles = 3, .sc = 1, .delta = 0 },
+        .fq2p5 => .{ .l = 32, .ksc = 10, .fbits = 0, .nibbles = 3, .sc = 1, .delta = 0 },
+        .fq3 => .{ .l = 32, .ksc = 8, .fbits = 1, .nibbles = 2, .sc = 1, .delta = 8 },
+        .fq5p5 => .{ .l = 24, .ksc = 6, .fbits = 4, .nibbles = 3, .sc = 3, .delta = 4 },
+        .fq6 => .{ .l = 32, .ksc = 8, .fbits = 4, .nibbles = 4, .sc = 3, .delta = 4 },
         else => unreachable,
     };
-    const is_q2 = code == .t3p5;
-    const sc: u32 = if (code == .t5 or code == .t6) 4 else 1;
-    const delta: u32 = switch (code) {
-        .t5 => 7,
-        .t6 => 3,
-        else => 4,
-    };
+}
+
+fn nibsum(x: u32) u32 {
+    return (x & 0x0F0F0F0F) +% ((x >> 4) & 0x0F0F0F0F);
+}
+
+fn decodeFq10TileLate(code: Code, w: []const u32, q: *[256]u8, late: usize) void {
+    const spec = fq10Spec(code);
+    const wc: usize = @intCast(2 * spec.ksc);
     const wf = w[wc..];
     for (0..64) |t| {
-        const x = window(w[0..wc], @as(i64, @intCast(t + 1)) * ksc, l);
+        const x = window(w[0..wc], @as(i64, @intCast(t + 1)) * spec.ksc, spec.l);
         const tp = (t + late) & 3;
         const a = x *% fq10_k0[tp];
-        var cv = (a & 0x0F0F0F0F) +% ((a >> 4) & 0x0F0F0F0F);
-        if (!is_q2) {
+        var cv = nibsum(a);
+        if (spec.nibbles != 2) {
             const b = x *% fq10_k1[tp];
-            cv +%= b & 0x0F0F0F0F;
+            cv +%= if (spec.nibbles == 3) b & 0x0F0F0F0F else nibsum(b);
         }
-        const fv: u32 = if (fbits == 2)
-            (wf[t >> 2] >> @intCast(2 * (t & 3))) & 0x03030303
-        else if (fbits == 3) blk: {
-            const g = t >> 3;
-            const s = t & 7;
-            const w0 = wf[3 * g];
-            const w1 = wf[3 * g + 1];
-            const w2 = wf[3 * g + 2];
-            break :blk switch (s) {
-                0 => w0 & 0x07070707,
-                1 => (w0 >> 3) & 0x07070707,
-                2 => w1 & 0x07070707,
-                3 => (w1 >> 3) & 0x07070707,
-                4 => w2 & 0x07070707,
-                5 => (w2 >> 3) & 0x07070707,
-                6 => ((w0 >> 6) & 0x03030303) | ((w1 >> 4) & 0x04040404),
-                else => ((w1 >> 7) & 0x01010101) | ((w2 >> 5) & 0x06060606),
-            };
-        } else if ((t & 1) != 0)
-            (wf[t >> 1] >> 4) & 0x0F0F0F0F
-        else
-            wf[t >> 1] & 0x0F0F0F0F;
-        const r = sc *% cv +% delta *% fv;
+        const fv: u32 = switch (spec.fbits) {
+            0 => 0,
+            1 => (wf[t >> 3] >> @intCast(t & 7)) & 0x01010101,
+            2 => (wf[t >> 2] >> @intCast(2 * (t & 3))) & 0x03030303,
+            3 => blk: {
+                const g = t >> 3;
+                const s = t & 7;
+                const w0 = wf[3 * g];
+                const w1 = wf[3 * g + 1];
+                const w2 = wf[3 * g + 2];
+                break :blk switch (s) {
+                    0 => w0 & 0x07070707,
+                    1 => (w0 >> 3) & 0x07070707,
+                    2 => w1 & 0x07070707,
+                    3 => (w1 >> 3) & 0x07070707,
+                    4 => w2 & 0x07070707,
+                    5 => (w2 >> 3) & 0x07070707,
+                    6 => ((w0 >> 6) & 0x03030303) | ((w1 >> 4) & 0x04040404),
+                    else => ((w1 >> 7) & 0x01010101) | ((w2 >> 5) & 0x06060606),
+                };
+            },
+            else => if ((t & 1) != 0)
+                (wf[t >> 1] >> 4) & 0x0F0F0F0F
+            else
+                wf[t >> 1] & 0x0F0F0F0F,
+        };
+        const r = spec.sc *% cv +% spec.delta *% fv;
         for (0..4) |v| q[4 * t + v] = @truncate(r >> @intCast(8 * v));
     }
 }
