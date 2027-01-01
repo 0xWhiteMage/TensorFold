@@ -434,8 +434,12 @@ pub fn stageEmbed(comptime C: type, g: anytype, weights: anytype, name: []const 
     const dst_addr = try h.buffer.at(h.offset);
     if (dst_addr % 16 != 0) return false;
     if (comptime @hasField(@TypeOf(g.*), "decode_graph")) {
-        if (g.decode_graph) |*dg| if (dg.active and tokens.len == 1) {
-            return g.hc_opt.launchEmbedBroadcast(g.backend.stream, dg.d_embed.ptr, dst_addr, 1);
+        if (g.decode_graph) |*dg| if (dg.active and tokens.len <= 8) {
+            // Graph-managed runs pre-stage every row's embedding contiguously in dg.d_embed
+            // (prepareRows runs before the pass, capture or eager alike): read them back instead
+            // of re-uploading. The upload path is capture poison — its Stage.temporary admit
+            // refuses mid-capture for every width > 1, killing all verify-graph captures.
+            return g.hc_opt.launchEmbedBroadcast(g.backend.stream, dg.d_embed.ptr, dst_addr, tokens.len);
         };
     }
     const fq = if (g.fitq) |*f| f else return false;
